@@ -1500,36 +1500,51 @@ final class AppleAdaptiveDCTDecoderTests: XCTestCase {
     }
 
     func testType1CopyCommandRepeatsRefinedSourcePixels() throws {
-        let framebuffer = Framebuffer(
-            width: 16, height: 8, pixelFormat: .bgra8888)
-        let decoder = AppleAdaptiveDCTDecoder()
-        let fullRect = FramebufferRect(
-            x: 0, y: 0, width: 16, height: 8,
-            encoding: .appleMultiVariantScreenshare)
+        // Cover every phase of the 8-pixel grid and copies clipped by the framebuffer.
+        let origins = Array(0..<8) + [25]
+        for y in origins {
+            for x in origins {
+                for vertical in [false, true] {
+                    let framebuffer = Framebuffer(
+                        width: x == 25 ? 38 : 32, height: y == 25 ? 38 : 32,
+                        pixelFormat: .bgra8888)
+                    let decoder = AppleAdaptiveDCTDecoder()
+                    let rect = FramebufferRect(
+                        x: UInt16(x), y: UInt16(y),
+                        width: vertical ? 8 : 16, height: vertical ? 16 : 8,
+                        encoding: .appleMultiVariantScreenshare)
+                    let destX = x + (vertical ? 0 : 8)
+                    let destY = y + (vertical ? 8 : 0)
+                    let width = min(8, framebuffer.width - destX)
+                    let height = min(8, framebuffer.height - destY)
+                    let context = "Source (\(x),\(y)), vertical copy: \(vertical)"
 
-        // Define one coefficient tile, then make the second tile a type-0
-        // previous-tile reference to it.
-        try decoder.render(
-            rect: fullRect,
-            payload: Data([
-                0, 0, 0, 10, 0, 1, 1, 0, 0, 8,
-                0x51, 0, 0, 0x10,
-            ]),
-            to: framebuffer)
-        XCTAssertEqual(
-            framebuffer.getPixels(x: 0, y: 0, width: 8, height: 8),
-            framebuffer.getPixels(x: 8, y: 0, width: 8, height: 8))
+                    // Command 5 defines the source, then command 1 or 2 copies it.
+                    try decoder.render(
+                        rect: rect,
+                        payload: Data([
+                            0, 0, 0, 10, 0, 1, 1, 0, 0, 8,
+                            vertical ? 0x52 : 0x51, 0, 0, 0x10,
+                        ]),
+                        to: framebuffer)
+                    let base = framebuffer.getPixels(x: x, y: y, width: width, height: height)
+                    XCTAssertEqual(
+                        framebuffer.getPixels(x: destX, y: destY, width: width, height: height),
+                        base, context)
 
-        // Refine tile 0 with nonzero chroma adjustments, then command 2 for
-        // tile 1. The latter must recopy tile 0 after its refinement.
-        try decoder.render(
-            rect: fullRect,
-            payload: Data([0, 0, 0, 5, 1, 0, 0, 0x40, 0xa8]),
-            to: framebuffer)
-
-        XCTAssertEqual(
-            framebuffer.getPixels(x: 0, y: 0, width: 8, height: 8),
-            framebuffer.getPixels(x: 8, y: 0, width: 8, height: 8))
+                    // Refine the first tile, then recopy it with type-1 command 2.
+                    try decoder.render(
+                        rect: rect,
+                        payload: Data([0, 0, 0, 5, 1, 0, 0, 0x40, 0xa8]),
+                        to: framebuffer)
+                    let refined = framebuffer.getPixels(x: x, y: y, width: width, height: height)
+                    XCTAssertNotEqual(refined, base, context)
+                    XCTAssertEqual(
+                        framebuffer.getPixels(x: destX, y: destY, width: width, height: height),
+                        refined, context)
+                }
+            }
+        }
     }
 
     func testType1CopyAtPartialRectRowUsesPreviousCommandTileGeneration() throws {
