@@ -236,15 +236,19 @@ final class StandardStreamEncryptionTests: XCTestCase {
         await session.disconnect()
     }
 
-    /// Type 30 with a server public key of 1 makes the shared secret 1, so
-    /// the session key is MD5(0x01) whatever the client's private key.
+    /// Type 30 with the modulus 2^512 - 1 and the server public key
+    /// 2^511 + 2^255. That number times itself is itself in this modulus, so
+    /// it is the shared secret whatever the client's private key.
+    private static let dhPublicKey = Data(
+        (0..<64).map { $0 % 32 == 0 ? 0x80 : 0 })
+
     fileprivate static func appleHandshake(dhAuth: Bool, serverCommands: [UInt8]) -> Data {
         var script = ProtocolVersion.apple.wireBytes()
         if dhAuth {
             script.append(contentsOf: [1, SecurityType.apple30.rawValue])
-            script.append(contentsOf: [0x00, 0x02, 0x00, 0x10])
-            script.append(Data(repeating: 0xFF, count: 16))
-            script.append(Data(repeating: 0, count: 15) + Data([1]))
+            script.append(contentsOf: [0x00, 0x02, 0x00, 0x40])
+            script.append(Data(repeating: 0xFF, count: 64))
+            script.append(dhPublicKey)
         } else {
             script.append(contentsOf: [1, SecurityType.none.rawValue])
         }
@@ -263,7 +267,7 @@ final class StandardStreamEncryptionTests: XCTestCase {
 
     fileprivate static var sessionKey: Data {
         var digest = [UInt8](repeating: 0, count: Int(CC_MD5_DIGEST_LENGTH))
-        _ = CC_MD5([UInt8(1)], 1, &digest)
+        _ = CC_MD5([UInt8](dhPublicKey), 64, &digest)
         return Data(digest)
     }
 
