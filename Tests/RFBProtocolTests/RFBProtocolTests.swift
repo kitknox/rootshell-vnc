@@ -971,6 +971,21 @@ final class MessageWriterTests: XCTestCase {
         ]))
     }
 
+    /// Apple's viewer turns HDR on with mode flag 0x1 (screensharingd: "set HDR flag for display index 0").
+    func testAppleDisplayConfigurationHDRModeFlag() {
+        XCTAssertEqual(AppleVirtualDisplayMode.hdrFlag, 0x1)
+        let mode = AppleVirtualDisplayMode(
+            pixelWidth: 3024, pixelHeight: 1690, pointWidth: 1512, pointHeight: 845,
+            flags: AppleVirtualDisplayMode.hdrFlag)
+        let display = AppleVirtualDisplay(
+            name: "HDR", widthInMillimeters: 369.45, heightInMillimeters: 207.8,
+            maximumPixelWidth: 3840, maximumPixelHeight: 2160, modes: [mode])
+        let data = MessageWriter.writeAppleDisplayConfiguration(
+            AppleDisplayConfiguration(displays: [display]))
+        // The mode record starts after the 12-byte header and the 156-byte display record; flags are its last word.
+        XCTAssertEqual(Data(data[192..<196]), Data([0x00, 0x00, 0x00, 0x01]))
+    }
+
     func testWriteApplePreciseScrollEvent() {
         let event = AppleScrollEvent(
             deltaX: 0x1234,

@@ -1538,6 +1538,7 @@ public final class VideoStreamManager: @unchecked Sendable {
         frameCallback: @escaping FrameCallback
     ) -> HEVCDecoder {
         let orderer = DecodedFrameOrderer(callback: frameCallback)
+        let formatProbe = DecodedFormatProbe()
         return HEVCDecoder(
             frameCallback: { [weak self] pixelBuffer, pts, frameTag in
                 guard let result = self?.recordDecoderOutput(
@@ -1546,6 +1547,11 @@ public final class VideoStreamManager: @unchecked Sendable {
                     presentationTime: pts),
                       result.accepted else {
                     return
+                }
+                // One line per decoder and format change: shows whether the
+                // server sends 10-bit or an HDR transfer curve.
+                if let format = formatProbe.observe(pixelBuffer) {
+                    self?.log.info("Decoded video format \(format)")
                 }
                 if result.completedRecovery {
                     self?.log.warning(

@@ -327,6 +327,9 @@ private struct PendingRemoteDisplaySize: Sendable, Equatable {
     let pixelHeight: UInt16
     let pointWidth: UInt16
     let pointHeight: UInt16
+    /// HDR virtual display (mode flag 0x1). A change of this value alone is a
+    /// new request, so turning HDR on or off reuses the resize queueing.
+    var hdr = false
 }
 
 /// Resolve the number of Apple media receiver streams without ever asking for
@@ -876,6 +879,9 @@ public actor TransportSession {
     private var standardDesktopLayout: ExtendedDesktopSizePayload?
     private var pendingRemoteDisplaySize: PendingRemoteDisplaySize?
     private var lastSentRemoteDisplaySize: PendingRemoteDisplaySize?
+    /// The viewer asked for an HDR virtual display. Off at connect: HDR is
+    /// turned on in the session, as in Apple's viewer.
+    private var virtualDisplayHDR = false
     /// Standard-mode command 29 not yet answered by DisplayInfo2. The Mac
     /// applies display changes one at a time, so newer sizes queue behind it.
     private var awaitedStandardVirtualDisplay: PendingRemoteDisplaySize?
@@ -1824,6 +1830,29 @@ public actor TransportSession {
             AppleServerCapabilities.displayConfigurationCommand) == true
     }
 
+    /// Turn HDR on or off for the Apple virtual display (Dynamic Resolution).
+    /// Apple's viewer does this by sending the display configuration again with
+    /// mode flag 0x1 on every mode; the server then switches the virtual display
+    /// to its reference HDR mode and restarts the media in HDR. Returns false
+    /// when nothing was sent (no change, or no virtual display yet: the flag
+    /// then goes with the next display request).
+    @discardableResult
+    public func setVirtualDisplayHDR(_ enabled: Bool) async throws -> Bool {
+        guard virtualDisplayHDR != enabled else { return false }
+        virtualDisplayHDR = enabled
+        log.info("Virtual display HDR \(enabled ? "on" : "off") requested")
+        guard usesAppleVirtualDisplays,
+              let base = pendingRemoteDisplaySize ?? lastSentRemoteDisplaySize else {
+            return false
+        }
+        _ = try await requestRemoteDisplaySize(
+            pixelWidth: base.pixelWidth,
+            pixelHeight: base.pixelHeight,
+            pointWidth: base.pointWidth,
+            pointHeight: base.pointHeight)
+        return true
+    }
+
     /// Request one remote display matching the client viewport. Apple servers
     /// use the capability-gated virtual-display command behind Dynamic
     /// Resolution; regular servers use standard SetDesktopSize only after
@@ -1838,7 +1867,8 @@ public actor TransportSession {
             pixelWidth: pixelWidth,
             pixelHeight: pixelHeight,
             pointWidth: pointWidth,
-            pointHeight: pointHeight)
+            pointHeight: pointHeight,
+            hdr: virtualDisplayHDR)
         guard requested != lastSentRemoteDisplaySize else {
             // Returning to the size already sent drops a queued newer one.
             pendingRemoteDisplaySize = nil
@@ -4566,11 +4596,14 @@ public actor TransportSession {
         // and point dimensions. A nominal 110 points/inch gives the virtual display
         // a stable physical size without affecting its explicit HiDPI mode.
         let millimetersPerPoint = Float(25.4 / 110.0)
+        // Mode flag 0x1 asks for an HDR virtual display.
+        let modeFlags = requested.hdr ? AppleVirtualDisplayMode.hdrFlag : 0
         let mode = AppleVirtualDisplayMode(
             pixelWidth: UInt32(requested.pixelWidth),
             pixelHeight: UInt32(requested.pixelHeight),
             pointWidth: UInt32(requested.pointWidth),
-            pointHeight: UInt32(requested.pointHeight))
+            pointHeight: UInt32(requested.pointHeight),
+            flags: modeFlags)
         // These are fixed capability maxima, not the active mode or an active
         // resolution cap. The requested pixel/point pair below selects 2×.
         let displayCount = requestAppleMediaStream ? requestedDisplayCount : 1
@@ -4676,7 +4709,7 @@ public actor TransportSession {
                 + "\(requested.pixelHeight) pixels (\(requested.pointWidth)x"
                 + "\(requested.pointHeight) points), count=\(displays.count) "
                 + "captureLuma=\(appleMediaActiveCaptureLumaSamples) "
-                + "tiles=\(activeAppleMediaTilesPerFrame)")
+                + "tiles=\(activeAppleMediaTilesPerFrame) hdr=\(requested.hdr)")
     }
 
     /// Whether no display change is queued or in flight. Sink emissions can
@@ -5544,6 +5577,9 @@ public actor TransportSession {
             appleMediaSupportsHDR = offer.videoStream1Flags.map { flags in
                 flags & 0x02 != 0
             } ?? false
+            log.info(
+                "Apple media offer: video flags=\(offer.videoStream1Flags.map { String(format: "0x%02X", $0) } ?? "none") "
+                    + "hdr=\(appleMediaSupportsHDR)")
         }
         try configureAppleMediaComCryptionIfPresent(offer.rawPayload)
         try await configureAppleMediaUDP(for: offer)
@@ -6516,10 +6552,14 @@ public actor TransportSession {
             ?? fbWidth
         let profileHeight = displayInfo.map { UInt16(clamping: $0.height) }
             ?? fbHeight
+        // The password-only path (encoding 1010 message 1) never reads the
+        // server's HDR flag. Say HDR while the viewer asked for an HDR virtual
+        // display (the server restarts the media after that display change).
+        let advertisesHDR = appleMediaSupportsHDR || virtualDisplayHDR
         let profile = AppleMediaNegotiationProfile(
             framebufferWidth: profileWidth,
             framebufferHeight: profileHeight,
-            supportsHDR: appleMediaSupportsHDR,
+            supportsHDR: advertisesHDR,
             tilesPerFrame: UInt64(selectedAppleMediaTilesPerFrame(
                 pixelWidth: Int(profileWidth),
                 pixelHeight: Int(profileHeight)))
@@ -6529,7 +6569,7 @@ public actor TransportSession {
                 + "ssrc=\(ssrc) aspect=\(profile.aspectRatio.landscapeWidth)/"
                 + "\(profile.aspectRatio.landscapeHeight) "
                 + "display=\(displayIndex.map { String($0 + 1) } ?? "audio") "
-                + "hdr=\(appleMediaSupportsHDR) tiles=\(profile.tilesPerFrame)"
+                + "hdr=\(advertisesHDR) serverHDR=\(appleMediaSupportsHDR) tiles=\(profile.tilesPerFrame)"
         )
         let data = try profile.makeOffer(
             kind: mode == 8 ? .audio : .screen,
@@ -6641,7 +6681,8 @@ public actor TransportSession {
         }
 
         let bindings = ports.map { AppleMediaUDPBinding(localPort: $0, remotePort: $0) }
-        log.debug("Server AVC media type-1 offered UDP ports \(ports); opening symmetric sockets")
+        log.debug("Server AVC media type-1 offered UDP ports \(ports); opening symmetric sockets"
+            + " body=\(hexDump(message.body.prefix(64)))")
         await openAppleMediaUDPOrReportUnavailable(bindings: bindings)
 
         if entersThroughMessageOne {
