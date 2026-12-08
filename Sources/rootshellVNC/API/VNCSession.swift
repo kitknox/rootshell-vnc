@@ -1194,6 +1194,10 @@ public final class VNCSession {
     private var intentionallyDisconnected = false
     @ObservationIgnored
     private var hasEstablishedConnection = false
+    /// The user logged out of a separate session on the Mac. A
+    /// reconnect would log in again.
+    @ObservationIgnored
+    private var appleSeparateSessionEnded = false
     /// Sticky across automatic reconnects for this connection attempt. If a
     /// server accepts a one-picture offer but never starts a video source, the
     /// replacement transport retries its known native four-source profile.
@@ -2331,6 +2335,9 @@ public final class VNCSession {
                 Task { await transport?.acknowledgeFileTransferBytes(bytes) }
             }
 
+        case .appleSeparateSessionEnded:
+            appleSeparateSessionEnded = true
+
         case .disconnected:
             handleDisconnected()
         }
@@ -2974,6 +2981,8 @@ public final class VNCSession {
 
     private func handleDisconnected() {
         logger.info("Disconnected")
+        let separateSessionEnded = appleSeparateSessionEnded
+        appleSeparateSessionEnded = false
         cleanupTransport(clearCredentials: intentionallyDisconnected)
 
         // A manual configuration restart or media-bootstrap recovery already
@@ -3008,6 +3017,13 @@ public final class VNCSession {
             return
         }
         #endif
+
+        if separateSessionEnded {
+            logger.info("The separate session ended on the Mac; not reconnecting")
+            automaticRecoveryDeclined = true
+            connectionState = .disconnected
+            return
+        }
 
         scheduleReconnect()
     }
@@ -3736,7 +3752,9 @@ public final class VNCSession {
             connection: customConnection,
             datagramProvider: configuration.datagramProvider,
             securityPolicy: configuration.securityPolicy,
-            certificateValidationHandler: configuration.certificateValidationHandler)
+            certificateValidationHandler: configuration.certificateValidationHandler,
+            appleSessionPreference: configuration.sessionPreference == .separateSession
+                ? .separateSession : .shareConsole)
         negotiatedCursorRendering = cursorRendering
         transportSession = transport
         let centersPaddedPicture = configuration.highPerformanceBandwidth == .constrained

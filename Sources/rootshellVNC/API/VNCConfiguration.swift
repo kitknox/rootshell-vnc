@@ -35,6 +35,18 @@ public struct VNCConfiguration: Sendable {
     /// publicly trusted certificates.
     public var certificateValidationHandler: VNCCertificateValidationHandler?
 
+    /// What to do when another user owns the remote Mac's screen.
+    public enum SessionPreference: String, Sendable, Equatable, CaseIterable {
+        /// Connect to the screen that is on the Mac now.
+        case shareConsole
+        /// Log in to a separate session as the authenticating user (macOS Screen Sharing
+        /// "Log in as yourself"). Needs a user name and an Apple key-based login.
+        case separateSession
+    }
+
+    /// Default `.shareConsole`.
+    public var sessionPreference: SessionPreference = .shareConsole
+
     /// Compatibility display-count choices. A value of `2` means Apple's
     /// "all displays combined" topology; use ``DisplayMode`` when the exact
     /// native topology matters.

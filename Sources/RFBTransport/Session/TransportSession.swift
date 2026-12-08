@@ -228,6 +228,10 @@ public enum SessionEvent: Sendable {
     /// `handshakeInfo.contentEncryption` now reports it.
     case standardStreamEncrypted
 
+    /// The Mac closed the separate session this connection
+    /// logged in to, as it does when that session logs out.
+    case appleSeparateSessionEnded
+
     /// Apple display info pseudo-encoding received.
     case displayInfo(AppleDisplayInfo)
 
@@ -386,6 +390,11 @@ public actor TransportSession {
     private let port: UInt16
     private let password: String
     private let username: String?
+    /// Share the screen or open a separate session when another user owns it.
+    private let appleSessionPreference: AppleSessionPreference
+    /// This connection logged in to a separate session. The Mac
+    /// closes the connection without a message when that session logs out.
+    private var joinedSeparateSession = false
     /// Optional reconnect-time profile choice. A server that declines the
     /// conventional one-picture profile is retried with its native compound
     /// capability without changing the application-wide negotiation policy.
@@ -967,8 +976,10 @@ public actor TransportSession {
         connection: (any RFBConnection)? = nil,
         datagramProvider: AppleMediaDatagramProvider? = nil,
         securityPolicy: VNCSecurityPolicy = .automatic,
-        certificateValidationHandler: VNCCertificateValidationHandler? = nil
+        certificateValidationHandler: VNCCertificateValidationHandler? = nil,
+        appleSessionPreference: AppleSessionPreference = .shareConsole
     ) {
+        self.appleSessionPreference = appleSessionPreference
         let environment = ProcessInfo.processInfo.environment
         self.runtimeEnvironment = environment
         self.appleMediaTilesPerFrameOverride = appleMediaTilesPerFrameOverride
@@ -1058,6 +1069,7 @@ public actor TransportSession {
         isDisconnecting = false
         terminalDisconnectHandled = false
         handshakeComplete = false
+        joinedSeparateSession = false
         framebufferBytesReceived = 0
         framebufferUpdateCount = 0
         framebufferRectCount = 0
@@ -2202,6 +2214,12 @@ public actor TransportSession {
         }
     }
 
+    /// A VNC password belongs to no account, so there is nobody to log in.
+    private var wantsSeparateAppleSession: Bool {
+        appleSessionPreference == .separateSession
+            && stateMachine.selectedSecurityType != .vncAuthentication
+    }
+
     private func sendClientInit() async throws {
         // 0x80 marks an Apple viewer so ServerInit carries the capability
         // prefix. 0x40 (media) adds session selection, which `readServerInit`
@@ -2210,7 +2228,9 @@ public actor TransportSession {
         if requestAppleMediaStream {
             flags = 0xc1
         } else if stateMachine.negotiatedVersion?.isApple == true {
-            flags = 0x81
+            // Without 0x40 the Mac asks no session question and
+            // shares the other user's screen.
+            flags = wantsSeparateAppleSession ? 0xc1 : 0x81
         } else {
             flags = 0x01
         }
@@ -2273,8 +2293,14 @@ public actor TransportSession {
 
         log.info("ServerInit: \(width)x\(height) '\(name)'")
 
+        // High Performance answers the Mac's session question after
+        // an account login too. Unread, the question was taken for screen data.
+        let announcesSessionChoice = appleServerCapabilities?.announcesSessionSelection == true
+        if appleSessionPreference == .separateSession, !announcesSessionChoice {
+            log.info("Separate session wanted, but the Mac asks no session question; connecting to the screen")
+        }
         if requestAppleMediaStream {
-            if stateMachine.selectedSecurityType == .vncAuthentication {
+            if stateMachine.selectedSecurityType == .vncAuthentication || announcesSessionChoice {
                 try await selectPasswordOnlyAppleSession()
             }
         } else if let appleServerCapabilities {
@@ -2343,20 +2369,15 @@ public actor TransportSession {
             | UInt32(payload[payload.startIndex + 5])
         // Prefer a direct console connection when the server offers it. Some
         // login states offer only action 0, which requests the current console
-        // session through the same password-authenticated exchange. Action 2
-        // has a different, larger request body and is not valid here.
-        let selection: UInt8
-        if actionMask & (1 << 1) != 0 {
-            selection = 1
-        } else if actionMask & (1 << 0) != 0 {
-            selection = 0
-        } else {
-            throw VNCProtocolError.protocolViolation(
-                "Apple server offered no supported console session action")
+        // session through the same password-authenticated exchange.
+        // Action 2 (a separate session) when the user chose it.
+        let separate = wantsSeparateAppleSession
+        guard let selection = AppleSessionAction.selection(
+            offered: actionMask, separate: separate) else {
+            throw VNCProtocolError.protocolViolation(separate
+                ? "This Mac does not offer a separate session (actions 0x\(String(actionMask, radix: 16)))"
+                : "Apple server offered no supported console session action")
         }
-        let machineNameField = payload.dropFirst(10).prefix(64)
-        let machineNameBytes = machineNameField.prefix { $0 != 0 }
-        let machineName = String(bytes: machineNameBytes, encoding: .utf8)
 
         var request = Data(repeating: 0, count: 74)
         request[0] = 0x00
@@ -2389,9 +2410,9 @@ public actor TransportSession {
             throw VNCProtocolError.protocolViolation(
                 "Apple session selection failed (version=\(resultVersion), status=\(status))")
         }
-        log.info(
-            "Selected password-only Apple console session with action \(selection)"
-                + "\(machineName.map { " on \($0)" } ?? "")")
+        joinedSeparateSession = selection == AppleSessionAction.separateSession
+        // The name field can hold the user at the screen: not logged.
+        log.info("Selected Apple session action \(selection)")
     }
 
     private func readReasonString() async throws -> String {
@@ -2829,6 +2850,10 @@ public actor TransportSession {
         emitState()
         await stopAppleMediaUDP()
         await tcp.close()
+        // Only a plain end of the stream, not a network error.
+        if joinedSeparateSession, error == .connectionClosed {
+            continuation?.yield(.appleSeparateSessionEnded)
+        }
         continuation?.yield(.disconnected)
         continuation?.finish()
     }

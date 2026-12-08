@@ -148,7 +148,9 @@ final class TransportSessionScriptedTests: XCTestCase {
         let verified = try XCTUnwrap(srp.verify(a: proof.mpi(), m1: proof.opaque()))
         var reply = TestSRPServer.confirmationMessage(m2: verified.m2)
         reply.append(contentsOf: [0, 0, 0, 0])
-        reply.append(Self.appleServerInitMessage(width: 1280, height: 800, name: "wayshare"))
+        // 0x52 is a Mac nobody else is using: no session question.
+        reply.append(Self.appleServerInitMessage(
+            width: 1280, height: 800, name: "wayshare", flags: 0x52))
         try fixture.sendServerBytes(reply)
         try await connectTask.value
 
@@ -1343,6 +1345,114 @@ final class TransportSessionScriptedTests: XCTestCase {
             Data(sent.dropFirst(handshakeBytes).prefix(expected.count)),
             expected)
         await session.disconnect()
+    }
+
+    // MARK: Session question
+
+    private static func sessionQuestionScript(
+        allowedActions: UInt32,
+        security: SecurityType = .none
+    ) -> Data {
+        var script = ProtocolVersion.apple.wireBytes()
+        script.append(contentsOf: [1, security.rawValue])
+        if security == .vncAuthentication { script.append(Data(repeating: 0x5a, count: 16)) }
+        script.append(contentsOf: [0, 0, 0, 0])
+        script.append(appleServerInitMessage(
+            width: 1920, height: 1080, name: "Shared Mac", flags: 0x56))
+        script.append(appleSessionActionAdvertisement(
+            allowedActions: allowedActions, machineName: "Someone"))
+        script.append(contentsOf: [0x00, 0x50, 0x00, 0x01, 0x00, 0x00])
+        script.append(Data(repeating: 0, count: 76))
+        return script
+    }
+
+    private static func sessionQuestionSession(
+        allowedActions: UInt32,
+        preference: AppleSessionPreference
+    ) async -> (ScriptedRFBConnection, TransportSession) {
+        let connection = ScriptedRFBConnection()
+        await connection.enqueueServerBytes(sessionQuestionScript(allowedActions: allowedActions))
+        return (connection, TransportSession(
+            host: "shared.test",
+            port: 5900,
+            password: "",
+            preferredEncodings: [.raw],
+            connection: connection,
+            appleSessionPreference: preference))
+    }
+
+    private func assertAnswer(
+        _ action: UInt8, in sent: Data, authBytes: Int = 0, line: UInt = #line
+    ) {
+        var expected = Data([0xc1])
+        expected.append(Self.appleConsoleSessionSelectionMessage(action: action))
+        let start = ProtocolVersion.apple.wireBytes().count + 1 + authBytes
+        XCTAssertEqual(Data(sent.dropFirst(start).prefix(expected.count)), expected, line: line)
+    }
+
+    /// Unread, the question desynchronized every High Performance session with
+    /// an account login while another user was at the screen. A VNC password
+    /// belongs to no account, so it always shares the screen.
+    func testHighPerformanceAnswersAnnouncedSessionQuestion() async throws {
+        let cases: [(SecurityType, AppleSessionPreference, UInt8)] = [
+            (.none, .shareConsole, 1),
+            (.none, .separateSession, 2),
+            (.vncAuthentication, .separateSession, 1),
+        ]
+        for (security, preference, action) in cases {
+            let authBytes = security == .vncAuthentication ? 16 : 0
+            let fixture = try LoopbackRFBFixture(serverBytes: Self.sessionQuestionScript(
+                allowedActions: 0x7, security: security))
+            defer { fixture.close() }
+            let session = TransportSession(
+                host: "127.0.0.1",
+                port: fixture.port,
+                password: "vnc-password",
+                preferredEncodings: [.appleH264, .mediaStreamOffer, .serverDisplayInfo, .raw],
+                appleSessionPreference: preference)
+            try await session.connect()
+            let captured = await fixture.waitForClientBytes(
+                atLeast: ProtocolVersion.apple.wireBytes().count + 1 + authBytes + 75)
+            assertAnswer(action, in: try XCTUnwrap(captured), authBytes: authBytes)
+            await session.disconnect()
+        }
+    }
+
+    func testStandardAsksForAndSelectsSeparateSession() async throws {
+        let (connection, session) = await Self.sessionQuestionSession(
+            allowedActions: 0x7, preference: .separateSession)
+        try await session.connect()
+        assertAnswer(2, in: await connection.sentBytes())
+        await session.disconnect()
+    }
+
+    func testSeparateSessionNeverFallsBackToTheOtherUsersScreen() async throws {
+        let (_, session) = await Self.sessionQuestionSession(
+            allowedActions: 0x3, preference: .separateSession)
+        do {
+            try await session.connect()
+            XCTFail("Connected to the other user's screen")
+        } catch {}
+        await session.disconnect()
+    }
+
+    func testEndOfSeparateSessionIsReported() async throws {
+        for preference in AppleSessionPreference.allCases {
+            let (connection, session) = await Self.sessionQuestionSession(
+                allowedActions: 0x7, preference: preference)
+            try await session.connect()
+            await connection.finishServerStream()
+            let reported = await Self.withTimeout(seconds: 2) {
+                var reported = false
+                for await event in session.events {
+                    if case .appleSeparateSessionEnded = event { reported = true }
+                    if case .disconnected = event { break }
+                }
+                return reported
+            }
+            XCTAssertEqual(reported, preference == .separateSession, preference.rawValue)
+            await session.disconnect()
+        }
     }
 
     func testDesktopSizeDoesNotSuppressAppleDisplayEventsInSameUpdate() async throws {
