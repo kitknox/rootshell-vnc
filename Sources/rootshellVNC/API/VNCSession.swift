@@ -825,12 +825,14 @@ public final class VNCSession {
     /// HDR can be asked for: a High Performance session with Dynamic Resolution
     /// (Match Client) on a server that has the display command, so it shows an
     /// Apple virtual display. Not with the low-bandwidth profile, whose HDR
-    /// offer the Mac leaves unanswered. The host app also checks that its own
+    /// offer the Mac leaves unanswered, and not with two virtual displays,
+    /// which are never asked for again. The host app also checks that its own
     /// screen can show HDR (EDR headroom above 1).
     public var canRequestVirtualDisplayHDR: Bool {
         connectionState.isConnected
             && isHighPerformanceMode
             && configuration.displaySizingMode == .matchClient
+            && configuration.displayMode != .twoVirtualDisplays
             && configuration.highPerformanceBandwidth != .constrained
             && serverCapabilities?.supportsServerCommand(
                 AppleServerCapabilities.displayConfigurationCommand) == true
@@ -2812,6 +2814,14 @@ public final class VNCSession {
 
     var presentedVideoDisplayRegions: [CGRect] {
         let count = max(1, activeVideoDisplayCount)
+        // Two virtual displays are laid out as the Mac announces
+        // them (equal halves only while their sizes are not known yet).
+        if configuration.displayMode == .twoVirtualDisplays, count == 2,
+           remoteDisplayRegions.count >= 2 {
+            let pair = Array(remoteDisplayRegions.prefix(2))
+            let union = pair[0].union(pair[1])
+            return pair.map { $0.offsetBy(dx: -union.minX, dy: -union.minY) }
+        }
         if configuration.displaySizingMode != .matchClient,
            remoteDisplayRegions.count >= count {
             if count == 1,
@@ -3003,8 +3013,13 @@ public final class VNCSession {
             height: height,
             resizeExistingRenderer: resizeExistingRenderer)
         guard geometryChanged || mediaDisplaySizeOverride != nil else { return }
+        // Two virtual displays have the Mac's sizes, never the window's.
+        let twoDisplaySizes = await transportSession?.twoVirtualDisplayPixelSizes
 
         func mediaDisplaySize(at index: Int) -> (width: Int, height: Int) {
+            if let twoDisplaySizes, twoDisplaySizes.indices.contains(index) {
+                return twoDisplaySizes[index]
+            }
             if let mediaDisplaySizeOverride {
                 return mediaDisplaySizeOverride
             }
@@ -4764,7 +4779,12 @@ public final class VNCSession {
 
         let fallbackWidth = framebufferWidth > 0 ? framebufferWidth : Int(offer.width)
         let fallbackHeight = framebufferHeight > 0 ? framebufferHeight : Int(offer.height)
+        // Two virtual displays have the Mac's sizes, never the window's.
+        let twoDisplaySizes = await originatingTransport?.twoVirtualDisplayPixelSizes
         func displaySize(at index: Int) -> (width: Int, height: Int) {
+            if let twoDisplaySizes, twoDisplaySizes.indices.contains(index) {
+                return twoDisplaySizes[index]
+            }
             if index == 0,
                activeVideoDisplayCount == 1,
                configuration.displaySizingMode != .matchClient,

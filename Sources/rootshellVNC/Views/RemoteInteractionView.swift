@@ -3028,6 +3028,10 @@ final class RemoteInputUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate,
     ) -> Bool {
         guard let owner = Self.catalystMouseButtonOwner, owner !== self,
               owner.physicalButtonPress != nil else { return false }
+        // A press held in another window (one display per window)
+        // must not take this window's pointer: a press whose button-up that
+        // window never saw would block it for good.
+        guard owner.window === window else { return false }
         guard recognizer.state == .began || recognizer.state == .changed else { return true }
         claimCatalystMouseButtons()
         // Another window's coordinates mean nothing to the owner.
