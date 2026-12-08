@@ -570,6 +570,18 @@ public actor TransportSession {
     /// and origin, without sending DesktopSize, so the update that announced
     /// it carries a synthesized resize to the selected display's dimensions.
     private var pendingSelectedDisplayResize: FramebufferRect?
+    /// The physical display the user chose for a one-display
+    /// session. Nil, or an ID the server does not announce, means the first
+    /// announced display.
+    private var preferredAppleDisplayID: UInt32?
+    /// The display a running session asked for with SetDisplay,
+    /// until the server's display layout confirms it.
+    private var unconfirmedAppleDisplay: AppleDisplayInfo?
+    /// The Mac announced one display, so no SetDisplay was sent.
+    private var followsSoleAppleDisplay = false
+    /// Counts SetDisplay requests, so a late fallback for an old
+    /// one does nothing.
+    private var appleDisplaySwitchGeneration: UInt64 = 0
     private var sentAppleMediaAutoFrameUpdate = false
     private var appleMediaGenerationTracker = AppleMediaNegotiationGenerationTracker()
     private var acceptedAppleMediaStream = false
@@ -2969,8 +2981,13 @@ public actor TransportSession {
                 // The batched layout event below is additive and is used for
                 // atomic topology replacement/geometry recovery.
                 continuation?.yield(.displayInfo(info))
-                try await sendAppleStandardDisplaySelectionIfNeeded(
-                    display: info)
+                // Wait for the chosen display's record. The
+                // fallback after the update covers a display that is gone.
+                if preferredAppleDisplayID == nil
+                    || preferredAppleDisplayID == info.displayIndex {
+                    try await sendAppleStandardDisplaySelectionIfNeeded(
+                        display: info)
+                }
                 // Feed to state machine (informational, no response)
                 let _ = stateMachine.handle(event: .receivedAppleDisplayInfo(info))
                 pixelData = Data()
@@ -3103,12 +3120,17 @@ public actor TransportSession {
                     let displayInfos = appleDisplayInfo2Records(payload)
                     completeAppleDisplayLayout = displayInfos
                     emitAppleDisplayInfoCompatibilityEvents(displayInfos)
+                    confirmAppleDisplaySwitch(displayInfos)
                     if await noteStandardVirtualDisplayLayout(displayInfos) {
                         // The virtual display replaced every physical one.
                         sentAppleMediaInitialSetDisplay = true
-                    } else if let firstDisplay = displayInfos.first {
+                    } else if let chosenDisplay = preferredAppleDisplay(
+                        in: displayInfos) {
+                        try await selectAddedAppleDisplayIfNeeded(
+                            chosenDisplay,
+                            announcedDisplayCount: displayInfos.count)
                         try await sendAppleStandardDisplaySelectionIfNeeded(
-                            display: firstDisplay,
+                            display: chosenDisplay,
                             announcedDisplayCount: displayInfos.count)
                     }
                 }
@@ -3169,6 +3191,13 @@ public actor TransportSession {
             if rect.isSuccessfulDesktopResize {
                 pendingResize = rect
             }
+        }
+
+        // The classic records did not include the chosen display.
+        if preferredAppleDisplayID != nil,
+           let fallbackDisplay = classicAppleDisplayLayout.first {
+            try await sendAppleStandardDisplaySelectionIfNeeded(
+                display: fallbackDisplay)
         }
 
         if let selectedDisplayResize = pendingSelectedDisplayResize {
@@ -4220,6 +4249,7 @@ public actor TransportSession {
             // sole display. Forcing SetDisplay here resets AppleVNCServer's
             // caches while it is satisfying the initial full-frame request,
             // which can leave it returning DisplayInfo2 indefinitely.
+            followsSoleAppleDisplay = true
             log.info("Using Apple server default for sole announced display ID \(displayID)")
             return
         }
@@ -4249,6 +4279,155 @@ public actor TransportSession {
         log.info(
             "Adopting selected display geometry \(width)x\(height) "
                 + "in place of \(fbWidth)x\(fbHeight)")
+    }
+
+    // MARK: - Display selection
+
+    /// Choose the physical display of a one-display Standard session. Call
+    /// before `connect`; a connected session uses `selectAppleDisplay(_:)`.
+    /// High Performance ignores it: the Mac sends the video of its main
+    /// display whatever SetDisplay says, and only the pointer would move.
+    public func setPreferredAppleDisplayID(_ displayID: UInt32?) {
+        preferredAppleDisplayID = displayID
+    }
+
+    private func preferredAppleDisplay(
+        in displays: [AppleDisplayInfo]
+    ) -> AppleDisplayInfo? {
+        displays.first { $0.displayIndex == preferredAppleDisplayID }
+            ?? displays.first
+    }
+
+    /// Switch a connected Standard session to another physical display with
+    /// Apple's SetDisplay. The server then encodes only that display, at its
+    /// own size, without sending DesktopSize.
+    ///
+    /// Updates that the server sent before it handled the request still show
+    /// the old display, and the DCT decoder must read them with the old
+    /// geometry. So nothing changes here until the server answers with its
+    /// display layout: `confirmAppleDisplaySwitch` then adopts the new size
+    /// and asks for the whole picture.
+    ///
+    /// Returns false when nothing was sent: High Performance, an all-displays
+    /// or virtual-display session, a server that is not a Mac, or a display
+    /// without a usable size.
+    @discardableResult
+    public func selectAppleDisplay(
+        _ display: AppleDisplayInfo
+    ) async throws -> Bool {
+        guard !isDisconnecting,
+              !requestAppleMediaStream,
+              requestedDisplayCount == 1,
+              !requestsVirtualDisplays,
+              stateMachine.negotiatedVersion?.isApple == true,
+              display.width > 0, display.height > 0,
+              display.width <= UInt32(UInt16.max),
+              display.height <= UInt32(UInt16.max) else { return false }
+        preferredAppleDisplayID = display.displayIndex
+        sentAppleMediaInitialSetDisplay = true
+        followsSoleAppleDisplay = false
+        unconfirmedAppleDisplay = nil
+        appleDisplaySwitchGeneration &+= 1
+        let generation = appleDisplaySwitchGeneration
+        try await sendClientPayload(appleSetDisplayMessage(
+            isGlobal: false, displayID: display.displayIndex))
+        // Wait for the answer only from now on: a display list read while the
+        // request was being sent was not an answer to it. A missed answer
+        // costs the fallback's delay, nothing more.
+        guard generation == appleDisplaySwitchGeneration else { return true }
+        unconfirmedAppleDisplay = display
+        log.info("Asked for Apple display ID \(display.displayIndex)")
+        Task { [weak self] in
+            try? await Task.sleep(for: Self.appleDisplaySwitchAnswerTimeout)
+            await self?.adoptUnansweredAppleDisplaySwitch(generation)
+        }
+        return true
+    }
+
+    /// The Mac answered every SetDisplay in a recorded log within 25 ms.
+    static let appleDisplaySwitchAnswerTimeout = Duration.seconds(1)
+
+    /// No display list came after SetDisplay: switch anyway, as before
+    /// 2026-11-27. Updates of the old display can no longer be on the way.
+    private func adoptUnansweredAppleDisplaySwitch(_ generation: UInt64) async {
+        guard generation == appleDisplaySwitchGeneration, !isDisconnecting,
+              let display = unconfirmedAppleDisplay else { return }
+        unconfirmedAppleDisplay = nil
+        let width = UInt16(display.width)
+        let height = UInt16(display.height)
+        log.warning(
+            "No display list after SetDisplay; switching to Apple display ID "
+                + "\(display.displayIndex) anyway: \(width)x\(height)")
+        usesDeferredAppleDisplayLayout = false
+        if width != fbWidth || height != fbHeight {
+            fbWidth = width
+            fbHeight = height
+            stateMachine.acceptFramebufferGeometry(width: width, height: height)
+            if awaitingAppleDCTBootstrap {
+                resetAppleDCTBootstrapCoverage()
+            }
+            unacknowledgedUpdates += 1
+            unacknowledgedUpdateBytesQueue.append(0)
+            pendingAsyncStreamFramebufferUpdates += 1
+            continuation?.yield(.framebufferUpdate([(
+                FramebufferRect(
+                    x: 0, y: 0, width: width, height: height,
+                    encoding: .desktopSize),
+                Data())]))
+        }
+        var payload = Data()
+        if appleAutoUpdateActive {
+            payload.append(appleAutoFrameUpdateMessage(intervalMilliseconds: 0))
+        }
+        payload.append(ClientMessage.framebufferUpdateRequest(
+            incremental: false,
+            x: 0, y: 0, width: width, height: height).serialize())
+        fullFramebufferRequestPending = false
+        do {
+            try await sendClientPayload(payload)
+            framebufferRequestSentNanos = DispatchTime.now().uptimeNanoseconds
+        } catch {
+            log.warning("Could not ask for the new display: \(error.localizedDescription)")
+        }
+    }
+
+    /// A session that started with one screen never named it. When the Mac
+    /// gains a screen, it stops sending only the first one, so name the screen
+    /// to show, with the same steps as a switch.
+    private func selectAddedAppleDisplayIfNeeded(
+        _ display: AppleDisplayInfo,
+        announcedDisplayCount: Int
+    ) async throws {
+        guard followsSoleAppleDisplay, announcedDisplayCount > 1 else { return }
+        followsSoleAppleDisplay = false
+        log.info("The Mac now has \(announcedDisplayCount) displays")
+        try await selectAppleDisplay(display)
+    }
+
+    /// The server's first display layout after SetDisplay: what follows shows
+    /// the new display. The resize goes after the rectangles of this update,
+    /// and the full request after the resize (the framebuffer and the Mac's
+    /// change-gated updates still hold the old display, even at the same size).
+    private func confirmAppleDisplaySwitch(_ displays: [AppleDisplayInfo]) {
+        guard let asked = unconfirmedAppleDisplay else { return }
+        unconfirmedAppleDisplay = nil
+        appleDisplaySwitchGeneration &+= 1
+        let display = displays.first {
+            $0.displayIndex == asked.displayIndex
+                && $0.width > 0 && $0.height > 0
+                && $0.width <= UInt32(UInt16.max)
+                && $0.height <= UInt32(UInt16.max)
+        } ?? asked
+        let width = UInt16(display.width)
+        let height = UInt16(display.height)
+        usesDeferredAppleDisplayLayout = false
+        pendingSelectedDisplayResize = FramebufferRect(
+            x: 0, y: 0, width: width, height: height,
+            encoding: .desktopSize)
+        fullFramebufferRequestPending = true
+        log.info(
+            "Switched to Apple display ID \(display.displayIndex): "
+                + "\(width)x\(height) in place of \(fbWidth)x\(fbHeight)")
     }
 
     private func resetAppleDCTBootstrapCoverage() {
