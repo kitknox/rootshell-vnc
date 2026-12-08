@@ -1684,10 +1684,9 @@ public final class VNCSession {
                 + "pressReturn=\(pressingReturn) focusField=\(focusesField)")
         lastLoginPasswordDeliveryNanos = DispatchTime.now().uptimeNanoseconds
 
-        let focusX = UInt16(clamping: framebufferWidth / 2)
-        let focusY = UInt16(clamping: framebufferHeight / 2)
+        let focus = loginPasswordFocusPoint
         let focusEvents = focusesField
-            ? Self.loginPasswordFocusInputEvents(x: focusX, y: focusY)
+            ? Self.loginPasswordFocusInputEvents(x: focus.x, y: focus.y)
             : []
         let events = focusEvents
             + Self.loginPasswordInputEvents(
@@ -2527,6 +2526,30 @@ public final class VNCSession {
             framebufferSize: CGSize(
                 width: framebufferWidth,
                 height: framebufferHeight))
+    }
+
+    /// A High Performance session that shows one physical display. The session
+    /// chose it with SetDisplay, so the server takes pointer positions from the
+    /// top left of that display. The framebuffer can still have the size of the
+    /// whole desktop: only a Standard session adopts the size of the display.
+    private var pointerIsRelativeToDisplay: Bool {
+        isHighPerformanceMode
+            && configuration.displaySizingMode != .matchClient
+            && presentedDisplayCount == 1
+    }
+
+    /// What a pointer position in the presented picture needs added before it
+    /// is sent.
+    var presentedInputOrigin: CGPoint {
+        pointerIsRelativeToDisplay ? .zero : presentedFramebufferRegion?.origin ?? .zero
+    }
+
+    /// Where the click for the Login Window's password field goes.
+    var loginPasswordFocusPoint: (x: UInt16, y: UInt16) {
+        let size = pointerIsRelativeToDisplay
+            ? presentedFramebufferSize
+            : CGSize(width: framebufferWidth, height: framebufferHeight)
+        return (UInt16(clamping: Int(size.width) / 2), UInt16(clamping: Int(size.height) / 2))
     }
 
     var presentedFramebufferSize: CGSize {
