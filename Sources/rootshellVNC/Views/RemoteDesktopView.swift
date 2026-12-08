@@ -434,6 +434,10 @@ public struct RemoteDesktopView: View {
             }
         }
         .onChange(of: desktopControlRequests) { old, new in
+            // A new controller starts with the view's pointer mode.
+            if new.controller != old.controller {
+                desktopControls?.pointerMode = pointerMode
+            }
             guard new.controller != nil, old.controller == new.controller else { return }
             #if canImport(UIKit)
             // Two toggles can land in one update; only the parity moves the panel.
@@ -444,6 +448,24 @@ public struct RemoteDesktopView: View {
             if new.curtainPrompts != old.curtainPrompts {
                 presentHostCurtainPrompt()
             }
+            // Commands and Pointer from the host's menu.
+            if new.commands != old.commands, let desktopControls {
+                for command in desktopControls.takePendingCommands(
+                    newest: new.commands &- old.commands) {
+                    keyboardCapture.noteExternalInput()
+                    switch command {
+                    case .shortcut(let shortcut): keyboardHandler.handleMenuShortcut(shortcut)
+                    case .command(let command): keyboardHandler.handleRemoteCommand(command)
+                    }
+                }
+            }
+            if new.pointerModes != old.pointerModes, let desktopControls {
+                pointerMode = desktopControls.requestedPointerMode
+            }
+        }
+        // The host's menu shows the current pointer mode.
+        .onChange(of: pointerMode, initial: true) { _, mode in
+            if desktopControls?.pointerMode != mode { desktopControls?.pointerMode = mode }
         }
         #if canImport(UIKit)
         // The overlay's teardown never reports, so its last measurements would
@@ -876,13 +898,18 @@ public struct RemoteDesktopView: View {
         var controller: UUID?
         var fileTransferToggles = 0
         var curtainPrompts = 0
+        // Commands and Pointer from the host's menu.
+        var commands = 0
+        var pointerModes = 0
     }
 
     private var desktopControlRequests: DesktopControlRequests {
         guard let desktopControls else { return DesktopControlRequests() }
         var requests = DesktopControlRequests(
             controller: desktopControls.identity,
-            curtainPrompts: desktopControls.curtainPromptRequests)
+            curtainPrompts: desktopControls.curtainPromptRequests,
+            commands: desktopControls.commandRequests,
+            pointerModes: desktopControls.pointerModeRequests)
         #if canImport(UIKit)
         requests.fileTransferToggles = desktopControls.fileTransfersToggleRequests
         #endif
