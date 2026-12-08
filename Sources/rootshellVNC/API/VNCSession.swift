@@ -2269,6 +2269,11 @@ public final class VNCSession {
         guard configuration.displaySizingMode == .matchClient,
               ProcessInfo.processInfo.environment[
                 "ROOTSHELL_VNC_DISABLE_MATCH_CLIENT"] != "1" else { return nil }
+        // A virtual display that keeps one size.
+        if let fixed = configuration.fixedVirtualDisplayPointSize,
+           let size = RemoteDisplaySize.fixed(pointSize: fixed) {
+            return size
+        }
         let size = RemoteDisplaySize.matching(viewSize: viewSize)
         if RenderCommitStats.shared != nil, let size {
             VNCLogger(category: "RenderStats").debug(

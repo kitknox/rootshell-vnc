@@ -221,6 +221,12 @@ public struct VNCConfiguration: Sendable {
             : [.standard, .fullQuality]
     }
 
+    /// With `displaySizingMode == .matchClient`, the virtual
+    /// display keeps this size in points and does not follow the window.
+    /// A size the codec cannot carry (under 640x480 points, or not whole
+    /// 16-pixel columns and 8-pixel rows) is ignored: the window decides.
+    public var fixedVirtualDisplayPointSize: CGSize? = nil
+
     /// Whether a capable server should render at the client viewport size.
     public var displaySizingMode: DisplaySizingMode {
         didSet {
