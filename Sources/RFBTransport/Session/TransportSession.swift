@@ -3086,9 +3086,10 @@ public actor TransportSession {
                     payload.append(try await readControlChannel(exactly: remaining))
                 }
                 let layout = try ExtendedDesktopSizePayload(data: payload)
-                try await noteStandardDesktopSizeSupport(layout)
-                continuation?.yield(.desktopLayout(layout))
-                emittedLayoutEvent = true
+                if try await noteStandardDesktopSizeSupport(layout, in: rect) {
+                    continuation?.yield(.desktopLayout(layout))
+                    emittedLayoutEvent = true
+                }
                 pixelData = payload
 
             case .encryptionInfo:
@@ -4984,13 +4985,30 @@ public actor TransportSession {
             width: fbWidth, height: fbHeight).serialize()
     }
 
+    /// Records an ExtendedDesktopSize announcement and reports whether its
+    /// layout describes the server's real geometry.
+    ///
+    /// A nonzero status in `rect.y` rejects a SetDesktopSize request, and
+    /// some servers (neatvnc, behind wayvnc) echo the rejected layout back in
+    /// that reply. Adopting it would size input mapping and presentation to a
+    /// desktop that does not exist, so a rejection only proves the server
+    /// handles the extension; the last accepted layout stays in force.
+    @discardableResult
     private func noteStandardDesktopSizeSupport(
-        _ layout: ExtendedDesktopSizePayload
-    ) async throws {
+        _ layout: ExtendedDesktopSizePayload,
+        in rect: FramebufferRect
+    ) async throws -> Bool {
+        guard rect.isSuccessfulDesktopResize else {
+            log.info(
+                "Server rejected desktop layout "
+                    + "\(rect.width)x\(rect.height): reason=\(rect.x) status=\(rect.y)")
+            return false
+        }
         standardDesktopLayout = layout
         guard let pendingRemoteDisplaySize,
-              !usesAppleVirtualDisplays else { return }
+              !usesAppleVirtualDisplays else { return true }
         try await sendStandardDesktopSize(pendingRemoteDisplaySize)
+        return true
     }
 
     private func sendStandardDesktopSize(
@@ -5946,7 +5964,7 @@ public actor TransportSession {
             offset += pixelDataLength
             if rect.encoding == .extendedDesktopSize {
                 let layout = try ExtendedDesktopSizePayload(data: pixelData)
-                try await noteStandardDesktopSizeSupport(layout)
+                try await noteStandardDesktopSizeSupport(layout, in: rect)
             } else if rect.encoding == .mediaStreamOffer {
                 try await handleAppleMediaStreamOfferPayload(pixelData)
             } else if rect.encoding == .appleH264,

@@ -815,6 +815,103 @@ final class TransportSessionScriptedTests: XCTestCase {
         await session.disconnect()
     }
 
+    /// neatvnc (wayvnc) answers a SetDesktopSize it refuses with the client's
+    /// requested layout and a nonzero status. That echo is not the server's
+    /// geometry: adopting it maps every tap against a desktop that does not
+    /// exist (issue #16). The accepted layout must stay in force.
+    func testRejectedSetDesktopSizeKeepsAcceptedLayout() async throws {
+        let connection = ScriptedRFBConnection()
+        var script = ProtocolVersion.v3_8.wireBytes()
+        script.append(contentsOf: [1, SecurityType.none.rawValue])
+        script.append(contentsOf: [0, 0, 0, 0])
+        script.append(Self.serverInitMessage(width: 1920, height: 1080, name: "wayvnc"))
+        await connection.enqueueServerBytes(script)
+
+        let session = TransportSession(
+            host: "wayvnc.test",
+            port: 5900,
+            password: "",
+            preferredEncodings: [.raw],
+            requestsVirtualDisplays: true,
+            connection: connection)
+        _ = try await session.requestRemoteDisplaySize(
+            pixelWidth: 1080, pixelHeight: 2400, pointWidth: 360, pointHeight: 800)
+        try await session.connect()
+
+        func layoutPayload(id: UInt32, width: UInt16, height: UInt16) -> Data {
+            var layout = Data([1, 0, 0, 0])
+            layout.append(Self.uint32Bytes(id))
+            layout.append(contentsOf: [
+                0, 0, 0, 0,
+                UInt8(width >> 8), UInt8(width & 0xff),
+                UInt8(height >> 8), UInt8(height & 0xff),
+            ])
+            layout.append(Self.uint32Bytes(0))
+            return layout
+        }
+
+        await connection.enqueueServerBytes(Self.framebufferUpdate([(
+            Self.rectangleHeader(
+                x: 0, y: 0, width: 1920, height: 1080,
+                encoding: Encoding.extendedDesktopSize.rawValue),
+            layoutPayload(id: 7, width: 1920, height: 1080)
+        )]))
+        let firstRequest = ClientMessage.setDesktopSize(SetDesktopSizeRequest(
+            width: 1080, height: 2400,
+            screens: [SetDesktopSizeScreen(id: 7, width: 1080, height: 2400)])).serialize()
+        let sentFirstRequest = await Self.waitUntil {
+            Self.occurrenceCount(
+                of: firstRequest, in: await connection.sentBytes()) == 1
+        }
+        XCTAssertTrue(sentFirstRequest)
+
+        // reason 1 (this client's request), status 1 (resize prohibited),
+        // carrying the requested geometry under a different screen id.
+        await connection.enqueueServerBytes(Self.framebufferUpdate([(
+            Self.rectangleHeader(
+                x: 1, y: 1, width: 1080, height: 2400,
+                encoding: Encoding.extendedDesktopSize.rawValue),
+            layoutPayload(id: 9, width: 1080, height: 2400)
+        )]))
+
+        let observed = await Self.withTimeout(seconds: 2) {
+            var layouts: [ExtendedDesktopSizePayload] = []
+            var updates: [[(FramebufferRect, Data)]] = []
+            for await event in session.events {
+                switch event {
+                case .desktopLayout(let layout):
+                    layouts.append(layout)
+                case .framebufferUpdate(let rects):
+                    updates.append(rects)
+                    if updates.count == 2 {
+                        return (layouts, updates.last?.first?.0)
+                    }
+                default:
+                    break
+                }
+            }
+            return (layouts, nil)
+        }
+        let (layouts, rejection) = try XCTUnwrap(observed)
+        XCTAssertEqual(layouts.map { $0.screens.map(\.id) }, [[7]])
+        XCTAssertEqual(layouts.first?.screens.first?.width, 1920)
+        XCTAssertEqual(layouts.first?.screens.first?.height, 1080)
+        XCTAssertEqual(rejection?.isSuccessfulDesktopResize, false)
+
+        // A later request still targets the screen the server reported, not
+        // the id from the rejected echo.
+        _ = try await session.requestRemoteDisplaySize(
+            pixelWidth: 2400, pixelHeight: 1080, pointWidth: 800, pointHeight: 360)
+        let followUp = ClientMessage.setDesktopSize(SetDesktopSizeRequest(
+            width: 2400, height: 1080,
+            screens: [SetDesktopSizeScreen(id: 7, width: 2400, height: 1080)])).serialize()
+        let sentFollowUp = await Self.waitUntil {
+            Self.occurrenceCount(of: followUp, in: await connection.sentBytes()) == 1
+        }
+        XCTAssertTrue(sentFollowUp)
+        await session.disconnect()
+    }
+
     /// `portableEncodings` rewrites the list for conventional servers rather
     /// than adding to it, so it has to honour the server-rendered choice too.
     /// Asserting the whole byte stream proves nothing else shifted with it.
