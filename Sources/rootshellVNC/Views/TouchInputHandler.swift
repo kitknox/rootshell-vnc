@@ -301,6 +301,8 @@ final class TrackpadDragLock {
     #if canImport(UIKit)
     @ObservationIgnored weak var inputView: RemoteInputUIView?
     #endif
+    /// Runs once when the held button next comes up, by any path.
+    @ObservationIgnored var onRelease: (() -> Void)?
 
     func engage() {
         isHeld = true
@@ -315,8 +317,12 @@ final class TrackpadDragLock {
     func release() -> (mask: UInt8, x: UInt16, y: UInt16)? {
         guard isHeld else { return nil }
         isHeld = false
-        defer { lastEvent = nil }
-        return lastEvent
+        let event = lastEvent
+        lastEvent = nil
+        let onRelease = self.onRelease
+        self.onRelease = nil
+        onRelease?()
+        return event
     }
 }
 

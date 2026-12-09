@@ -13713,22 +13713,6 @@
         }
       }
     },
-    "Hold Left Button" : {
-      "localizations" : {
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "按住鼠标左键"
-          }
-        },
-        "zh-Hant" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "按住滑鼠左鍵"
-          }
-        }
-      }
-    },
     "Host" : {
       "localizations" : {
         "ar" : {
@@ -14959,22 +14943,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "左鍵"
-          }
-        }
-      }
-    },
-    "Left Button Held" : {
-      "localizations" : {
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "鼠标左键已按住"
-          }
-        },
-        "zh-Hant" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "滑鼠左鍵已按住"
           }
         }
       }
@@ -22221,22 +22189,6 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "釋放鍵盤擷取"
-          }
-        }
-      }
-    },
-    "Release Left Button" : {
-      "localizations" : {
-        "zh-Hans" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "松开鼠标左键"
-          }
-        },
-        "zh-Hant" : {
-          "stringUnit" : {
-            "state" : "translated",
-            "value" : "放開滑鼠左鍵"
           }
         }
       }

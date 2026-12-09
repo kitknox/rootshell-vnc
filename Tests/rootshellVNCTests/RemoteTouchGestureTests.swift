@@ -68,6 +68,23 @@ final class RemoteTouchGestureTests: XCTestCase {
     }
 
     @MainActor
+    func testDragLockRunsItsReleaseHookOnceWhenTheButtonComesUp() {
+        let dragLock = TrackpadDragLock()
+        let handler = TouchInputHandler { _, _, _ in }.applying(dragLock)
+        var releases = 0
+
+        dragLock.engage()
+        dragLock.onRelease = { releases += 1 }
+        handler.handleMove(x: 20, y: 30)
+        XCTAssertEqual(releases, 0)
+        handler.release(dragLock)
+        handler.release(dragLock)
+
+        XCTAssertEqual(releases, 1)
+        XCTAssertNil(dragLock.onRelease)
+    }
+
+    @MainActor
     func testReleasingDragLockKeepsAnIndependentMouseButtonDown() {
         var masks: [UInt8] = []
         let dragLock = TrackpadDragLock()

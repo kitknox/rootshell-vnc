@@ -2445,6 +2445,14 @@ final class RemoteInputUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate,
         }
     }
 
+    /// Releases one owner's modifiers without the chord delay, for input that
+    /// follows at once and must not inherit them.
+    private func endPointerModifiersNow(_ owner: UInt64?) {
+        guard let owner else { return }
+        supplementalModifierState.end(.pointer(owner))
+            .forEach(sendSupplementalTransition)
+    }
+
     private func releasePointerModifiersNow() {
         supplementalModifierState.releasePointerOwners()
             .forEach(sendSupplementalTransition)
@@ -3599,6 +3607,7 @@ final class RemoteInputUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate,
             switch recognizer.state {
             case .began:
                 beginTrackpadStroke(from: mode == .drag ? recognizer.translation : .zero)
+                revealTrackpadCursorIfOffscreen()
                 fallthrough
             case .changed:
                 if moveTrackpadCursor(to: recognizer.translation) {
@@ -3942,8 +3951,12 @@ final class RemoteInputUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate,
               pointerMode == .trackpad,
               !pointerDragActive,
               !touchHoldDragActive,
-              physicalButtonPress == nil,
-              let point = trackpadWirePoint() else { return }
+              !uploadDragActive,
+              physicalButtonPress == nil else { return }
+        // A pinch can leave the cursor off the visible desktop; press only
+        // what the user can see, as the long-press drag does.
+        revealTrackpadCursorIfOffscreen()
+        guard let point = trackpadWirePoint() else { return }
         cancelScrollInteraction()
         stopEdgeScrolling()
         fireDragEngageFeedback()
@@ -3955,10 +3968,18 @@ final class RemoteInputUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate,
         touchHandler.handleMove(x: point.x, y: point.y)
     }
 
-    private func releaseTrackpadDragLock() {
+    /// Brings the locked button up. `handingOff` is for input that presses
+    /// buttons outside the touch handler at once (an upload drag, the login
+    /// password's focus click): the lock's modifiers come up before it rather
+    /// than after the chord delay, so that click is not modified.
+    func releaseTrackpadDragLock(handingOff: Bool = false) {
         guard let trackpadDragLock, trackpadDragLock.inputView === self else { return }
         touchHandler.release(trackpadDragLock)
-        endPointerModifiers(dragLockModifierOwner)
+        if handingOff {
+            endPointerModifiersNow(dragLockModifierOwner)
+        } else {
+            endPointerModifiers(dragLockModifierOwner)
+        }
         dragLockModifierOwner = nil
     }
 
@@ -5181,6 +5202,8 @@ extension RemoteInputUIView: UIDropInteractionDelegate {
             VNCFileTransferController.suggestedName(for: $0.itemProvider)
         }
         releasePointerDrag()
+        // The upload presses and releases the button itself.
+        releaseTrackpadDragLock(handingOff: true)
         uploadDragActive = fileTransfers.beginUploadDrag(names: names, x: point.x, y: point.y)
     }
 
