@@ -6,6 +6,10 @@ import Foundation
 /// points is a 2× HiDPI display).
 public struct AppleVirtualDisplayMode: Sendable, Equatable {
     public static let wireSize = 28
+    /// Mode flag for an HDR virtual display. Apple's viewer sets it on every
+    /// mode when its HDR button is on; the server then uses its reference HDR
+    /// mode and HDR media (seen in screensharingd logs, macOS 27).
+    public static let hdrFlag: UInt32 = 0x1
 
     public let pixelWidth: UInt32
     public let pixelHeight: UInt32

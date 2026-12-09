@@ -15,6 +15,8 @@ import simd
 ///   compute kernel for bi-planar 8-bit YCbCr `444f`/`444v`/`420f`/`420v`, or
 ///   DMA blit for `32BGRA`), with an automatic `CIContext` fallback for exotic
 ///   pixel formats or headless environments without Metal.
+/// - HDR bands (PQ or HLG) are stitched or cropped into a 10-bit YCbCr frame
+///   that keeps their own code values and color tags, as passthrough would.
 ///
 /// Designed to run on a dedicated background serial queue off `@MainActor` so
 /// GPU scheduling and completion waits never stall touch/pointer/keyboard input.
@@ -152,8 +154,10 @@ final class VideoBandCompositor: @unchecked Sendable {
     private var pool: CVPixelBufferPool?
     private var poolWidth = 0
     private var poolHeight = 0
+    private var poolFormat: OSType = 0
     /// Guarded by `coreImageContextLock`.
     private var coreImageContextStorage: CIContext?
+    private var hdrCoreImageContextStorage: CIContext?
     private let sRGBColorSpace = CGColorSpace(name: CGColorSpace.sRGB)
     private let metalSetupWillBeginForTesting: (@Sendable () -> Void)?
 
@@ -224,6 +228,21 @@ final class VideoBandCompositor: @unchecked Sendable {
         return context
     }
 
+    /// Copies code values without color matching, in half floats so 10-bit
+    /// samples survive whatever the platform's default working format is.
+    private func hdrCoreImageContext() -> CIContext {
+        coreImageContextLock.lock()
+        defer { coreImageContextLock.unlock() }
+        if let context = hdrCoreImageContextStorage { return context }
+        let context = CIContext(options: [
+            .cacheIntermediates: false,
+            .workingColorSpace: NSNull(),
+            .workingFormat: CIFormat.RGBAh,
+        ])
+        hdrCoreImageContextStorage = context
+        return context
+    }
+
     /// Drop the destination pool. Safe to call from the main thread at any
     /// time: it takes only `stateLock`, so it never waits for a composite or
     /// for shader compilation, and it never compiles shaders itself. The
@@ -234,6 +253,7 @@ final class VideoBandCompositor: @unchecked Sendable {
         pool = nil
         poolWidth = 0
         poolHeight = 0
+        poolFormat = 0
         stateLock.unlock()
     }
 
@@ -262,12 +282,30 @@ final class VideoBandCompositor: @unchecked Sendable {
             }
         }
 
+        let sortedBands = bands.sorted(by: { $0.key < $1.key })
+        let centered = centersSinglePicture && sortedBands.count == 1
+
+        // An 8-bit sRGB frame would clip HDR bands to standard range.
+        if let hdrSource = Self.sharedHDRSource(of: sortedBands) {
+            guard let destination = makeDestination(
+                width: width,
+                height: height,
+                format: Self.hdrDestinationFormat) else {
+                return nil
+            }
+            composeHDRWithCoreImage(
+                sortedBands: sortedBands,
+                source: hdrSource,
+                destination: destination,
+                width: width,
+                height: height,
+                centered: centered)
+            return destination
+        }
+
         guard let destination = makeDestination(width: width, height: height) else {
             return nil
         }
-
-        let sortedBands = bands.sorted(by: { $0.key < $1.key })
-        let centered = centersSinglePicture && sortedBands.count == 1
 
         if sortedBands.allSatisfy({ Self.isMetalSupportedFormat(CVPixelBufferGetPixelFormatType($0.value)) }),
            let metal = metalState(metalSetup),
@@ -911,33 +949,12 @@ final class VideoBandCompositor: @unchecked Sendable {
         centered: Bool
     ) {
         let outputBounds = CGRect(x: 0, y: 0, width: width, height: height)
-        var frame = CIImage(color: .black).cropped(to: outputBounds)
-        var top = 0
-
-        for (_, pixelBuffer) in sortedBands {
-            guard top < height else { break }
-            let sourceWidth = CVPixelBufferGetWidth(pixelBuffer)
-            let sourceHeight = CVPixelBufferGetHeight(pixelBuffer)
-            let leftInset = centered ? max(0, (sourceWidth - width) / 2) : 0
-            let topInset = centered ? max(0, (sourceHeight - height) / 2) : 0
-            let validHeight = min(sourceHeight - topInset, height - top)
-            guard sourceWidth > 0, validHeight > 0 else { continue }
-
-            let source = CIImage(cvPixelBuffer: pixelBuffer)
-            let crop = CGRect(
-                x: source.extent.minX + CGFloat(leftInset),
-                y: source.extent.maxY - CGFloat(topInset + validHeight),
-                width: min(CGFloat(width), source.extent.width - CGFloat(leftInset)),
-                height: CGFloat(validHeight))
-            let destinationBottom = height - top - validHeight
-            let placed = source
-                .cropped(to: crop)
-                .transformed(by: CGAffineTransform(
-                    translationX: -crop.minX,
-                    y: CGFloat(destinationBottom) - crop.minY))
-            frame = placed.composited(over: frame)
-            top += sourceHeight
-        }
+        let frame = Self.stackedImage(
+            of: sortedBands,
+            width: width,
+            height: height,
+            centered: centered,
+            imageOptions: [:])
 
         // The Metal path writes the bands' own R'G'B' values and tags the
         // frame with their color attachments. Produce the same frame here when
@@ -955,6 +972,120 @@ final class VideoBandCompositor: @unchecked Sendable {
             signature: sharedColor?.signature,
             sourceBuffer: sharedColor?.sourceBuffer,
             to: destination)
+    }
+
+    /// Stitch or crop HDR bands into a 10-bit YCbCr frame with their own
+    /// color tags. The tags go on first: Core Image writes YCbCr with the
+    /// destination's matrix, and the same matrix read the bands, so each
+    /// sample comes out as it went in.
+    private func composeHDRWithCoreImage(
+        sortedBands: [(key: UInt32, value: CVPixelBuffer)],
+        source: CVPixelBuffer,
+        destination: CVPixelBuffer,
+        width: Int,
+        height: Int,
+        centered: Bool
+    ) {
+        for key in [
+            kCVImageBufferColorPrimariesKey,
+            kCVImageBufferTransferFunctionKey,
+            kCVImageBufferYCbCrMatrixKey,
+            kCVImageBufferGammaLevelKey,
+            kCVImageBufferCGColorSpaceKey,
+            kCVImageBufferICCProfileKey,
+        ] {
+            CVBufferRemoveAttachment(destination, key)
+        }
+        for key in [
+            kCVImageBufferColorPrimariesKey,
+            kCVImageBufferTransferFunctionKey,
+            kCVImageBufferYCbCrMatrixKey,
+        ] {
+            if let value = CVBufferCopyAttachment(source, key, nil) {
+                CVBufferSetAttachment(destination, key, value, .shouldPropagate)
+            }
+        }
+        let frame = Self.stackedImage(
+            of: sortedBands,
+            width: width,
+            height: height,
+            centered: centered,
+            imageOptions: [.colorSpace: NSNull()])
+        hdrCoreImageContext().render(
+            frame,
+            to: destination,
+            bounds: CGRect(x: 0, y: 0, width: width, height: height),
+            colorSpace: nil)
+    }
+
+    /// The bands stacked top to bottom over black, each cropped to the frame.
+    private static func stackedImage(
+        of sortedBands: [(key: UInt32, value: CVPixelBuffer)],
+        width: Int,
+        height: Int,
+        centered: Bool,
+        imageOptions: [CIImageOption: Any]
+    ) -> CIImage {
+        let outputBounds = CGRect(x: 0, y: 0, width: width, height: height)
+        var frame = CIImage(color: .black).cropped(to: outputBounds)
+        var top = 0
+
+        for (_, pixelBuffer) in sortedBands {
+            guard top < height else { break }
+            let sourceWidth = CVPixelBufferGetWidth(pixelBuffer)
+            let sourceHeight = CVPixelBufferGetHeight(pixelBuffer)
+            let leftInset = centered ? max(0, (sourceWidth - width) / 2) : 0
+            let topInset = centered ? max(0, (sourceHeight - height) / 2) : 0
+            let validHeight = min(sourceHeight - topInset, height - top)
+            guard sourceWidth > 0, validHeight > 0 else { continue }
+
+            let source = CIImage(cvPixelBuffer: pixelBuffer, options: imageOptions)
+            let crop = CGRect(
+                x: source.extent.minX + CGFloat(leftInset),
+                y: source.extent.maxY - CGFloat(topInset + validHeight),
+                width: min(CGFloat(width), source.extent.width - CGFloat(leftInset)),
+                height: CGFloat(validHeight))
+            let destinationBottom = height - top - validHeight
+            let placed = source
+                .cropped(to: crop)
+                .transformed(by: CGAffineTransform(
+                    translationX: -crop.minX,
+                    y: CGFloat(destinationBottom) - crop.minY))
+            frame = placed.composited(over: frame)
+            top += sourceHeight
+        }
+        return frame
+    }
+
+    /// 10-bit 4:4:4 full range, the uncompressed form of what the decoder
+    /// returns for an HDR virtual display.
+    private static let hdrDestinationFormat = kCVPixelFormatType_444YpCbCr10BiPlanarFullRange
+
+    /// The first band, when every band is HDR (PQ or HLG) with the same
+    /// primaries, transfer function and YCbCr matrix, and none needs an ICC
+    /// conversion.
+    private static func sharedHDRSource(
+        of sortedBands: [(key: UInt32, value: CVPixelBuffer)]
+    ) -> CVPixelBuffer? {
+        func tags(_ buffer: CVPixelBuffer) -> [String?]? {
+            guard CVBufferCopyAttachment(buffer, kCVImageBufferICCProfileKey, nil) == nil,
+                  let transfer = attachmentString(buffer, kCVImageBufferTransferFunctionKey),
+                  transfer == (kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ as String)
+                    || transfer == (kCVImageBufferTransferFunction_ITU_R_2100_HLG as String) else {
+                return nil
+            }
+            return [
+                transfer,
+                attachmentString(buffer, kCVImageBufferColorPrimariesKey),
+                attachmentString(buffer, kCVImageBufferYCbCrMatrixKey),
+            ]
+        }
+        guard let first = sortedBands.first?.value,
+              let shared = tags(first),
+              sortedBands.dropFirst().allSatisfy({ tags($0.value) == shared }) else {
+            return nil
+        }
+        return first
     }
 
     /// The color description every band carries, when there is exactly one,
@@ -1008,17 +1139,21 @@ final class VideoBandCompositor: @unchecked Sendable {
 
     // MARK: - Destination Pool
 
-    private func makeDestination(width: Int, height: Int) -> CVPixelBuffer? {
+    private func makeDestination(
+        width: Int,
+        height: Int,
+        format: OSType = kCVPixelFormatType_32BGRA
+    ) -> CVPixelBuffer? {
         stateLock.lock()
         defer { stateLock.unlock() }
-        if pool == nil || poolWidth != width || poolHeight != height {
+        if pool == nil || poolWidth != width || poolHeight != height || poolFormat != format {
             let poolAttributes: [String: Any] = [
                 kCVPixelBufferPoolMinimumBufferCountKey as String: 4,
             ]
             let pixelAttributes: [String: Any] = [
                 kCVPixelBufferWidthKey as String: width,
                 kCVPixelBufferHeightKey as String: height,
-                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                kCVPixelBufferPixelFormatTypeKey as String: format,
                 kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String: Any],
                 kCVPixelBufferMetalCompatibilityKey as String: true,
             ]
@@ -1032,6 +1167,7 @@ final class VideoBandCompositor: @unchecked Sendable {
             pool = newPool
             poolWidth = width
             poolHeight = height
+            poolFormat = format
         }
 
         guard let pool else { return nil }

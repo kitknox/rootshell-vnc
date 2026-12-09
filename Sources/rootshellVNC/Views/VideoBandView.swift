@@ -102,6 +102,10 @@ public final class VideoBandLayerRenderer {
         displayLayer.videoGravity = .resize
         displayLayer.masksToBounds = true
         displayLayer.contentsScale = pixelScale
+        // HDR (PQ/HLG) frames from an HDR virtual display: without this the
+        // system tone-maps them to standard range and the picture looks dim.
+        // SDR frames are not changed by it.
+        VNCBrightnessCapability.prepareForEDR(displayLayer)
         containerLayer.addSublayer(displayLayer)
     }
 
