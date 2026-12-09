@@ -75,6 +75,7 @@ final class ScriptedHighPerformanceMac: @unchecked Sendable {
     init(
         displayCount: Int = 1,
         requestsVirtualDisplays: Bool = true,
+        bandwidth: AppleMediaBandwidthProfile = .full,
         serverCommands: [UInt8] = [AppleServerCapabilities.displayConfigurationCommand]
     ) async {
         let sockets = MediaSockets()
@@ -86,6 +87,7 @@ final class ScriptedHighPerformanceMac: @unchecked Sendable {
             preferredEncodings: Self.encodings,
             displayCount: displayCount,
             requestsVirtualDisplays: requestsVirtualDisplays,
+            appleMediaBandwidthProfile: bandwidth,
             connection: connection,
             datagramProvider: { _, remotePort, _ in try sockets.open(port: remotePort) })
         await connection.enqueueServerBytes(Self.login(serverCommands: serverCommands))

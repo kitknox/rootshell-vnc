@@ -799,12 +799,17 @@ public final class VNCSession {
     public private(set) var isVirtualDisplayHDREnabled = false
 
     /// HDR can be asked for: a High Performance session with Dynamic Resolution
-    /// (Match Client), so the server shows an Apple virtual display. The host
-    /// app also checks that its own screen can show HDR (EDR headroom above 1).
+    /// (Match Client) on a server that has the display command, so it shows an
+    /// Apple virtual display. Not with the low-bandwidth profile, whose HDR
+    /// offer the Mac leaves unanswered. The host app also checks that its own
+    /// screen can show HDR (EDR headroom above 1).
     public var canRequestVirtualDisplayHDR: Bool {
         connectionState.isConnected
             && isHighPerformanceMode
             && configuration.displaySizingMode == .matchClient
+            && configuration.highPerformanceBandwidth != .constrained
+            && serverCapabilities?.supportsServerCommand(
+                AppleServerCapabilities.displayConfigurationCommand) == true
     }
 
     /// Why this session left High Performance for Standard, if it did. The
@@ -1943,7 +1948,9 @@ public final class VNCSession {
         guard canRequestVirtualDisplayHDR, let transport = transportSession else {
             logger.info("Virtual display HDR \(enabled ? "on" : "off") not sent: connected="
                 + "\(connectionState.isConnected) highPerformance=\(isHighPerformanceMode) "
-                + "matchClient=\(configuration.displaySizingMode == .matchClient)")
+                + "matchClient=\(configuration.displaySizingMode == .matchClient) "
+                + "lowBandwidth=\(configuration.highPerformanceBandwidth == .constrained) "
+                + "displayCommand=\(serverCapabilities?.supportsServerCommand(AppleServerCapabilities.displayConfigurationCommand) == true)")
             return
         }
         guard isVirtualDisplayHDREnabled != enabled else { return }
@@ -1954,8 +1961,10 @@ public final class VNCSession {
                 self?.logger.info("Virtual display HDR \(enabled ? "on" : "off"): "
                     + (sent ? "display request sent" : "goes with the next display request"))
             } catch {
+                // The transport dropped the request unless a newer one replaced it.
+                let requested = await transport.isVirtualDisplayHDRRequested
                 guard let self else { return }
-                if self.transportSession === transport { self.isVirtualDisplayHDREnabled = !enabled }
+                if self.transportSession === transport { self.isVirtualDisplayHDREnabled = requested }
                 self.logger.warning("Virtual display HDR request failed: " + error.localizedDescription)
             }
         }

@@ -102,9 +102,62 @@ final class AppleVirtualDisplayHDRTests: XCTestCase {
         requests = await mac.displayRequests()
         XCTAssertEqual(requests.count, 2, "The HDR display is still on its way")
 
-        try await mac.runMediaGeneration(hdr: true)
+        // The display on its way is HDR, and its offer has to say so although
+        // the viewer has asked for SDR since.
+        let hdr = try await mac.runMediaGeneration(hdr: true)
+        XCTAssertEqual(try hdr.hdrModeBitmap(ofStream: 0), 9)
         requests = await mac.displayRequests(count: 3)
         XCTAssertEqual(requests.last, Self.sdrRequest)
+        let sdr = try await mac.runMediaGeneration()
+        XCTAssertEqual(try sdr.hdrModeBitmap(ofStream: 0), 1)
+        await mac.session.disconnect()
+    }
+
+    /// Off arrives while the On request is still being written. It must not
+    /// be taken for the display that On is replacing.
+    func testTurningHDROffWhileOnIsBeingWrittenStillSendsOff() async throws {
+        let mac = try await connectedMac()
+        await mac.connection.holdSends()
+        let session = mac.session
+        let turningOn = Task { try await session.setVirtualDisplayHDR(true) }
+        for _ in 0..<300 {
+            let requested = await session.isVirtualDisplayHDRRequested
+            let held = await mac.connection.heldSendCount
+            if requested, held > 0 { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let held = await mac.connection.heldSendCount
+        XCTAssertGreaterThan(held, 0, "The On request is not being written")
+
+        try await session.setVirtualDisplayHDR(false)
+        await mac.connection.releaseSends()
+        _ = try await turningOn.value
+
+        var requests = await mac.displayRequests(count: 2)
+        XCTAssertEqual(requests, [Self.sdrRequest, Self.hdrRequest])
+        try await mac.runMediaGeneration(hdr: true)
+        requests = await mac.displayRequests(count: 3)
+        XCTAssertEqual(requests.last, Self.sdrRequest, "Off was lost: the Mac stays in HDR")
+        await mac.session.disconnect()
+    }
+
+    /// A request the Mac never got must not count as made.
+    func testAFailedRequestCanBeMadeAgain() async throws {
+        let mac = try await connectedMac()
+        await mac.connection.failNextSend()
+        do {
+            try await mac.session.setVirtualDisplayHDR(true)
+            XCTFail("The write was meant to fail")
+        } catch {}
+        var requested = await mac.session.isVirtualDisplayHDRRequested
+        XCTAssertFalse(requested)
+
+        let sent = try await mac.session.setVirtualDisplayHDR(true)
+        XCTAssertTrue(sent)
+        requested = await mac.session.isVirtualDisplayHDRRequested
+        XCTAssertTrue(requested)
+        let requests = await mac.displayRequests(count: 2)
+        XCTAssertEqual(requests, [Self.sdrRequest, Self.hdrRequest])
         await mac.session.disconnect()
     }
 
@@ -112,10 +165,37 @@ final class AppleVirtualDisplayHDRTests: XCTestCase {
         let mac = await ScriptedHighPerformanceMac(serverCommands: [])
         try await mac.session.connect()
         try await mac.runMediaGeneration()
+        let supported = await mac.session.supportsVirtualDisplayHDR
+        XCTAssertFalse(supported)
+        let sent = try await mac.session.setVirtualDisplayHDR(true)
+        XCTAssertFalse(sent)
+        let requested = await mac.session.isVirtualDisplayHDRRequested
+        XCTAssertFalse(requested, "A choice the server cannot take must not be kept")
+        let requests = await mac.displayRequests()
+        XCTAssertEqual(requests, [])
+        let next = try await mac.runMediaGeneration()
+        XCTAssertEqual(try next.hdrModeBitmap(ofStream: 0), 1)
+        await mac.session.disconnect()
+    }
+
+    /// The Mac leaves a low-bandwidth HDR offer unanswered, so that profile
+    /// never asks for HDR.
+    func testLowBandwidthProfileDoesNotAskForHDR() async throws {
+        let mac = await ScriptedHighPerformanceMac(bandwidth: .constrained)
+        try await mac.session.connect()
+        try await requestDisplay(mac.session)
+        try await mac.runMediaGeneration()
+        _ = await mac.displayRequests(count: 1)
+        try await mac.runMediaGeneration()
+        let settled = await mac.displayChangeSettles()
+        XCTAssertTrue(settled)
+
+        let supported = await mac.session.supportsVirtualDisplayHDR
+        XCTAssertFalse(supported)
         let sent = try await mac.session.setVirtualDisplayHDR(true)
         XCTAssertFalse(sent)
         let requests = await mac.displayRequests()
-        XCTAssertEqual(requests, [])
+        XCTAssertEqual(requests, [Self.sdrRequest])
         await mac.session.disconnect()
     }
 }
