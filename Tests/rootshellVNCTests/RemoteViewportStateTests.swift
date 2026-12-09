@@ -562,6 +562,43 @@ final class RemoteViewportStateTests: XCTestCase {
             inset: 24), .zero)
     }
 
+    func testRevealFramebufferPointPreservesPointerAcrossStrokesAtFitScale() throws {
+        let viewSize = CGSize(width: 390, height: 844)
+        let framebufferSize = CGSize(width: 1920, height: 1080)
+        let bounds = CGRect(origin: .zero, size: viewSize)
+        var viewport = RemoteViewportState()
+        viewport.pan(by: CGSize(width: 150, height: 0),
+                     viewSize: viewSize, framebufferSize: framebufferSize)
+        var pointer = TrackpadPointerModel(
+            position: CGPoint(x: 1000, y: 500), framebufferSize: framebufferSize)
+        pointer.move(by: CGPoint(x: 700, y: 0), framebufferPixelsPerPoint: 1, velocity: 50)
+        let position = pointer.position
+        let before = try XCTUnwrap(viewport.viewPoint(
+            forFramebufferPoint: position, viewSize: viewSize, framebufferSize: framebufferSize))
+        XCTAssertFalse(bounds.contains(before))
+
+        XCTAssertTrue(viewport.revealFramebufferPoint(
+            position, viewSize: viewSize, framebufferSize: framebufferSize))
+
+        let after = try XCTUnwrap(viewport.viewPoint(
+            forFramebufferPoint: position, viewSize: viewSize, framebufferSize: framebufferSize))
+        XCTAssertTrue(bounds.contains(after))
+        XCTAssertEqual(after.y, before.y)
+        XCTAssertEqual(pointer.position, position)
+        XCTAssertFalse(viewport.revealFramebufferPoint(
+            position, viewSize: viewSize, framebufferSize: framebufferSize))
+    }
+
+    func testRevealFramebufferPointKeepsAnAlreadyVisiblePointStill() {
+        let viewSize = CGSize(width: 390, height: 844)
+        let framebufferSize = CGSize(width: 1920, height: 1080)
+        var viewport = RemoteViewportState()
+        let original = viewport
+        XCTAssertFalse(viewport.revealFramebufferPoint(
+            CGPoint(x: 1800, y: 900), viewSize: viewSize, framebufferSize: framebufferSize))
+        XCTAssertEqual(viewport, original)
+    }
+
     func testRevealCapsAnInsetWiderThanTheViewport() {
         var viewport = RemoteViewportState()
         viewport.zoom(
