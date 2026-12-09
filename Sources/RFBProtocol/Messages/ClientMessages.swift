@@ -43,6 +43,7 @@ public enum ClientMessage: Sendable, Equatable {
 
     /// Apple message type 23/subtype 8: gesture-scroll targeting metadata.
     case appleGestureScrollEvent(AppleGestureScrollEvent)
+    case appleMagnifyEvent(AppleMagnifyEvent)
 
     /// Apple message type 33: request accelerated media-stream configuration.
     case appleMediaStreamConfiguration
@@ -79,6 +80,7 @@ public enum ClientMessage: Sendable, Equatable {
         case .appleScrollEvent:            return AppleScrollEvent.messageType
         case .appleGestureEvent:           return AppleGestureEvent.messageType
         case .appleGestureScrollEvent:     return AppleGestureScrollEvent.messageType
+        case .appleMagnifyEvent:           return AppleMagnifyEvent.messageType
         case .appleMediaStreamConfiguration: return 0x21
         case .appleViewerInfo:             return 0x21
         case .appleMediaStreamRequest:     return 0x12
@@ -119,6 +121,8 @@ public enum ClientMessage: Sendable, Equatable {
             return MessageWriter.writeAppleGestureEvent(event)
         case .appleGestureScrollEvent(let event):
             return MessageWriter.writeAppleGestureScrollEvent(event)
+        case .appleMagnifyEvent(let event):
+            return MessageWriter.writeAppleMagnifyEvent(event)
         case .appleMediaStreamConfiguration:
             return MessageWriter.writeAppleMediaStreamConfiguration()
         case .appleViewerInfo(let acceptedServerMessages):

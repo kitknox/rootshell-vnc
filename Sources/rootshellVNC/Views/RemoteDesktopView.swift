@@ -67,6 +67,9 @@ public struct RemoteDesktopView: View {
     @State private var viewportPanningMode: RemoteViewportPanningMode
     @State private var pointerMode: RemotePointerMode
     @State private var keyboardActive = false
+    #if canImport(UIKit)
+    @State private var pinchZoomsRemoteApp = false
+    #endif
     @State private var confirmPasswordSend = false
     @State private var curtainPromptPresented = false
     @State private var keyboardCapture: VNCKeyboardCapture
@@ -502,6 +505,8 @@ public struct RemoteDesktopView: View {
             touchGestures: touchGestures,
             keyboardActive: $keyboardActive,
             hardwareKeyboardAttached: $hardwareKeyboardAttached,
+            sendsPinchToRemoteApp: pinchZoomsRemoteApp && session.supportsRemoteMagnification,
+            sendMagnifyEvent: { session.sendMagnifyEvent($0) },
             framebufferSize: framebufferSize,
             touchHandler: touchHandler,
             keyboardHandler: keyboardHandler,
@@ -681,6 +686,7 @@ public struct RemoteDesktopView: View {
             hostProvidesKeyboardButton: hudAccessory?.providesKeyboardButton ?? false,
             viewport: $viewport,
             viewportPanningMode: $viewportPanningMode,
+            pinchZoomsRemoteApp: session.supportsRemoteMagnification ? $pinchZoomsRemoteApp : nil,
             pointerMode: $pointerMode,
             isFullScreen: isFullScreen,
             toggleFullScreen: toggleFullScreen,

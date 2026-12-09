@@ -153,6 +153,7 @@ struct HUDMenu<SessionActions: View, SessionDisplay: View>: View {
     let hostProvidesKeyboardButton: Bool
     @Binding var viewport: RemoteViewportState
     @Binding var viewportPanningMode: RemoteViewportPanningMode
+    var pinchZoomsRemoteApp: Binding<Bool>? = nil
     @Binding var pointerMode: RemotePointerMode
     let isFullScreen: Bool
     let toggleFullScreen: (() -> Void)?
@@ -277,6 +278,13 @@ struct HUDMenu<SessionActions: View, SessionDisplay: View>: View {
         Menu {
             HUDFitScreenButton(viewport: $viewport)
             HUDPanningPicker(selection: $viewportPanningMode)
+            if let pinchZoomsRemoteApp {
+                Toggle(isOn: pinchZoomsRemoteApp) {
+                    Label(
+                        String(localized: "Pinch to Zoom Remote App", bundle: .module),
+                        systemImage: "arrow.up.left.and.arrow.down.right")
+                }
+            }
             sessionDisplay()
             extras.display
         } label: {

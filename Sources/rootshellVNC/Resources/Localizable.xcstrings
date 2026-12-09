@@ -19729,6 +19729,22 @@
         }
       }
     },
+    "Pinch to Zoom Remote App" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "捏合缩放远端应用"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "捏合縮放遠端 App"
+          }
+        }
+      }
+    },
     "Play Remote Audio" : {
       "localizations" : {
         "ar" : {
