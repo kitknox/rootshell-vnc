@@ -254,6 +254,12 @@ public struct VNCConfiguration: Sendable {
         }
     }
 
+    /// The Mac display that a one-display Standard session of the remote
+    /// displays shows (``VNCRemoteDisplay/id``). High Performance ignores it
+    /// and shows the Mac's main display. Nil, or an ID the server does not
+    /// announce, means its first display.
+    public var preferredDisplayID: UInt32? = nil
+
     /// Compatibility display-count spelling for the native display topology.
     ///
     /// `1` selects one display and `2` selects Apple's combined physical-
