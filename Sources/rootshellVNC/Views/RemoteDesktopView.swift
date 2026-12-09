@@ -60,6 +60,9 @@ public enum VNCKeyboardAvoidanceMode: Equatable, Sendable {
 public struct RemoteDesktopView: View {
     @Bindable var session: VNCSession
     @Environment(\.displayScale) private var displayScale
+    #if os(iOS) && !targetEnvironment(macCatalyst)
+    @Environment(\.scenePhase) private var scenePhase
+    #endif
 
     @State private var viewport = RemoteViewportState()
     /// Height at the bottom that a docked HUD bar keeps clear of the fitted screen.
@@ -358,6 +361,15 @@ public struct RemoteDesktopView: View {
                     catalystLayoutSize = geometry.size
                     #endif
                 }
+                #if os(iOS) && !targetEnvironment(macCatalyst)
+                .onDisappear { session.releaseHeldRemoteModifiers() }
+                .onChange(of: scenePhase) { _, phase in
+                    if phase != .active {
+                        session.releaseHeldRemoteModifiers()
+                    }
+                }
+                .onChange(of: pointerMode) { _, _ in session.releaseHeldRemoteModifiers() }
+                #endif
                 .onChange(of: session.loginPasswordPromptPending) { _, pending in
                     if pending {
                         presentPendingLoginPasswordPrompt()
@@ -735,9 +747,63 @@ public struct RemoteDesktopView: View {
                     }
                 }
                 passwordButton
+                #if os(iOS) && !targetEnvironment(macCatalyst)
+                if session.connectionState.isConnected {
+                    modifierHoldMenu
+                }
+                #endif
             },
             sessionDisplay: { curtainToggle })
+        #if os(iOS) && !targetEnvironment(macCatalyst)
+            .overlay(alignment: .topTrailing) {
+                if hasHeldRemoteModifier {
+                    Image(systemName: "keyboard.badge.ellipsis")
+                        .font(.caption2)
+                        .padding(3)
+                        .background(.regularMaterial, in: Circle())
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+            }
+            .accessibilityValue(hasHeldRemoteModifier
+                ? String(localized: "Remote Modifiers Held", bundle: .module) : "")
+        #endif
     }
+
+    #if os(iOS) && !targetEnvironment(macCatalyst)
+    private var hasHeldRemoteModifier: Bool {
+        [VNCKeyboardModifiers.shift, .control, .option, .command]
+            .contains { session.isHoldingRemoteModifier($0) }
+    }
+
+    private var modifierHoldMenu: some View {
+        Menu {
+            modifierHoldToggle(.shift, title: String(localized: "Shift", bundle: .module))
+            modifierHoldToggle(.control, title: String(localized: "Control", bundle: .module))
+            modifierHoldToggle(.option, title: String(localized: "Option", bundle: .module))
+            modifierHoldToggle(.command, title: String(localized: "Command", bundle: .module))
+            if hasHeldRemoteModifier {
+                Button(String(localized: "Unlock All Modifier Keys", bundle: .module)) {
+                    session.releaseHeldRemoteModifiers()
+                }
+            }
+        } label: {
+            Label(String(localized: "Remote Modifier Keys", bundle: .module), systemImage: "keyboard")
+        }
+    }
+
+    private func modifierHoldToggle(
+        _ modifier: VNCKeyboardModifiers,
+        title: String
+    ) -> some View {
+        Toggle(isOn: Binding(
+            get: { session.isHoldingRemoteModifier(modifier) },
+            set: { session.setRemoteModifier(modifier, held: $0) }
+        )) {
+            Text(title)
+        }
+    }
+    #endif
     #else
     /// Without the touch and keyboard layer there is little to group.
     private var hudMenu: some View {
