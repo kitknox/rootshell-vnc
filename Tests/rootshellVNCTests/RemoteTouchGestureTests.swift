@@ -45,6 +45,43 @@ final class RemoteTouchGestureTests: XCTestCase {
         XCTAssertEqual(events, [TouchInputHandler.leftButton])
     }
 
+    @MainActor
+    func testLockedDragKeepsLeftDownAcrossIndependentPointerStrokes() {
+        var events: [(mask: UInt8, x: UInt16, y: UInt16)] = []
+        let dragLock = TrackpadDragLock()
+        let handler = TouchInputHandler { events.append(($0, $1, $2)) }.applying(dragLock)
+
+        handler.handleMove(x: 20, y: 30)
+        dragLock.engage()
+        handler.handleMove(x: 20, y: 30)
+        handler.handleMove(x: 24, y: 30)
+        handler.handleDragEnd(x: 24, y: 30)
+        handler.handleMove(x: 25, y: 33)
+        handler.release(dragLock)
+        handler.release(dragLock)
+        handler.handleMove(x: 27, y: 33)
+
+        XCTAssertEqual(events.map(\.mask), [0, 1, 1, 1, 1, 0, 0])
+        XCTAssertEqual(events.map(\.x), [20, 20, 24, 24, 25, 25, 27])
+        XCTAssertEqual(events.map(\.y), [30, 30, 30, 30, 33, 33, 33])
+        XCTAssertFalse(dragLock.isHeld)
+    }
+
+    @MainActor
+    func testReleasingDragLockKeepsAnIndependentMouseButtonDown() {
+        var masks: [UInt8] = []
+        let dragLock = TrackpadDragLock()
+        let handler = TouchInputHandler { mask, _, _ in masks.append(mask) }.applying(dragLock)
+
+        dragLock.engage()
+        handler.handleMove(x: 20, y: 30)
+        handler.handleDrag(x: 21, y: 30, button: .right)
+        handler.release(dragLock)
+        handler.handleDragEnd(x: 21, y: 30)
+
+        XCTAssertEqual(masks, [1, 5, 4, 0])
+    }
+
     func testStandardConfigurationFollowsTheMacTrackpad() {
         let configuration = RemoteTouchGestureConfiguration.standard
         XCTAssertEqual(configuration.holdDuration, 0.3)

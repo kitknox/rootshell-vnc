@@ -158,6 +158,7 @@ struct HUDMenu<SessionActions: View, SessionDisplay: View>: View {
     let toggleFullScreen: (() -> Void)?
     let extras: VNCHUDMenuExtras
     let disconnect: () -> Void
+    var holdsLeftButton = false
     @ViewBuilder var sessionActions: () -> SessionActions
     @ViewBuilder var sessionDisplay: () -> SessionDisplay
 
@@ -192,11 +193,14 @@ struct HUDMenu<SessionActions: View, SessionDisplay: View>: View {
                 HUDCloseConnectionButton(disconnect: disconnect)
             }
         } label: {
-            HUDMenuButtonLabel()
+            HUDMenuButtonLabel(
+                systemImage: holdsLeftButton ? "lock.fill" : "line.3.horizontal")
         }
         .buttonStyle(.plain)
         .foregroundStyle(.primary)
-        .accessibilityLabel(String(localized: "Remote Desktop Controls", bundle: .module))
+        .accessibilityLabel(holdsLeftButton
+            ? String(localized: "Left Button Held", bundle: .module)
+            : String(localized: "Remote Desktop Controls", bundle: .module))
         .help(String(localized: "Remote Desktop Controls", bundle: .module))
     }
 
