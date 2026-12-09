@@ -251,7 +251,7 @@ public struct RemoteDesktopView: View {
         VStack(spacing: 0) {
             GeometryReader { geometry in
                 let framebufferSize = session.presentedFramebufferSize
-                let framebufferOrigin = session.presentedFramebufferRegion?.origin ?? .zero
+                let framebufferOrigin = session.presentedInputOrigin
                 // The fitted screen stops above a docked HUD bar. Zoomed in, it
                 // still draws underneath: only the ZStack clips.
                 let contentSize = CGSize(
