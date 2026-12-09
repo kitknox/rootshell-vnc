@@ -236,15 +236,14 @@ final class StandardStreamEncryptionTests: XCTestCase {
         await session.disconnect()
     }
 
-    /// Type 30 with a server public key of 1 makes the shared secret 1, so
-    /// the session key is MD5(0x01) whatever the client's private key.
+    /// The Mac's side of type 30.
+    fileprivate static let dhPeer = AppleDHTestPeer.rfc2409Group1
+
     fileprivate static func appleHandshake(dhAuth: Bool, serverCommands: [UInt8]) -> Data {
         var script = ProtocolVersion.apple.wireBytes()
         if dhAuth {
             script.append(contentsOf: [1, SecurityType.apple30.rawValue])
-            script.append(contentsOf: [0x00, 0x02, 0x00, 0x10])
-            script.append(Data(repeating: 0xFF, count: 16))
-            script.append(Data(repeating: 0, count: 15) + Data([1]))
+            script.append(dhPeer.challenge())
         } else {
             script.append(contentsOf: [1, SecurityType.none.rawValue])
         }
@@ -261,15 +260,9 @@ final class StandardStreamEncryptionTests: XCTestCase {
         return script
     }
 
-    fileprivate static var sessionKey: Data {
-        var digest = [UInt8](repeating: 0, count: Int(CC_MD5_DIGEST_LENGTH))
-        _ = CC_MD5([UInt8(1)], 1, &digest)
-        return Data(digest)
-    }
-
     /// 0x44f payload: mode 1, then the stream key and IV in AES-ECB under
     /// the session key.
-    fileprivate static func keyUpdate(key: Data, iv: Data) -> Data {
+    fileprivate static func keyUpdate(key: Data, iv: Data, sessionKey: Data) -> Data {
         var payload = Data([0, 0, 0, 1])
         payload.append(ecbEncrypt(key + iv, key: sessionKey))
         return payload
@@ -356,33 +349,43 @@ private struct EncryptedMac {
 
     static func start(reply kind: Reply = .keyUpdate, answersAtOnce: Bool = true) async throws -> EncryptedMac {
         typealias Tests = StandardStreamEncryptionTests
-        let keyRect = rect(encoding: 1103, payload: Tests.keyUpdate(key: streamKey, iv: streamIV))
         let pixelRect = rect(encoding: 0, width: 2, height: 1, payload: pixels)
         let encryptedUpdate = try encrypted(update(pixelRect))
-        let reply: Data
-        switch kind {
-        case .keyUpdate: reply = update(keyRect) + encryptedUpdate
-        case .keyWithPixels: reply = update(keyRect, pixelRect) + encryptedUpdate
-        case .pixelsThenKey: reply = update(pixelRect, keyRect) + encryptedUpdate
-        case .keyWithDisplayInfo:
-            var display = Data(count: 24) // index 0 at 0,0, 1920x1080
-            display[14] = 0x07; display[15] = 0x80; display[18] = 0x04; display[19] = 0x38
-            reply = update(keyRect, rect(encoding: -300, payload: display)) + encryptedUpdate
-        case .plaintextPixels: reply = update(pixelRect)
+        // The key update is sealed under the session key, which the Mac
+        // has only once the client's public key arrives.
+        let replyUnder: @Sendable (Data) -> Data = { sessionKey in
+            let keyRect = rect(
+                encoding: 1103,
+                payload: Tests.keyUpdate(key: streamKey, iv: streamIV, sessionKey: sessionKey))
+            switch kind {
+            case .keyUpdate: return update(keyRect) + encryptedUpdate
+            case .keyWithPixels: return update(keyRect, pixelRect) + encryptedUpdate
+            case .pixelsThenKey: return update(pixelRect, keyRect) + encryptedUpdate
+            case .keyWithDisplayInfo:
+                var display = Data(count: 24) // index 0 at 0,0, 1920x1080
+                display[14] = 0x07; display[15] = 0x80; display[18] = 0x04; display[19] = 0x38
+                return update(keyRect, rect(encoding: -300, payload: display)) + encryptedUpdate
+            case .plaintextPixels: return update(pixelRect)
+            }
         }
 
         let connection = ScriptedRFBConnection()
         await connection.enqueueServerBytes(Tests.appleHandshake(dhAuth: true, serverCommands: [0x12]))
         let needsAdvertisement = kind != .plaintextPixels
         let answered = OSAllocatedUnfairLock(initialState: false)
+        let sessionKey = OSAllocatedUnfairLock<Data?>(initialState: nil)
         await connection.setOnSend { data in
+            guard let key = sessionKey.withLock({ $0 }) else {
+                sessionKey.withLock { $0 = Tests.dhPeer.sessionKey(fromResponse: data) }
+                return nil
+            }
             guard answersAtOnce,
                   data.range(of: Tests.setEncryption) != nil,
                   !needsAdvertisement || advertisedEncodings(inBurst: data).contains(1103),
                   answered.withLock({ done in defer { done = true }; return !done }) else {
                 return nil
             }
-            return reply
+            return replyUnder(key)
         }
 
         let session = TransportSession(
@@ -420,9 +423,14 @@ private struct EncryptedMac {
             try await session.connect()
             didConnect.withLock { $0 = true }
         }
+        // Up to 2 s for the client's half of the key exchange.
+        for _ in 0..<400 where sessionKey.withLock({ $0 }) == nil {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let key = try XCTUnwrap(sessionKey.withLock { $0 }, "the client never answered type 30")
         let mac = EncryptedMac(
             session: session, connection: connection, events: events,
-            reply: reply, connecting: connecting, didConnect: didConnect)
+            reply: replyUnder(key), connecting: connecting, didConnect: didConnect)
         if answersAtOnce { try await mac.connected() }
         return mac
     }

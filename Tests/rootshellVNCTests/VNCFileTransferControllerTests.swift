@@ -103,24 +103,104 @@ final class VNCFileTransferControllerTests: XCTestCase {
     }
 
     /// A dangling link followed by a file of the same name must not write
-    /// through the link to a path outside the download folder.
+    /// through the link.
     func testWriterNeverWritesThroughALink() async throws {
         let folder = try temporaryFolder()
-        let outside = try temporaryFolder().appendingPathComponent("escaped")
         let events = WriterEvents()
         let writer = DownloadWriter(folder: folder) { events.append($0) }
         writer.addSession(1)
         feed(writer, [
             .item(session: 1, .init(kind: .folder, name: "top", level: 0)),
-            .item(session: 1, .init(kind: .symbolicLink, name: "x", level: 1, symbolicLinkTarget: outside.path)),
+            .item(session: 1, .init(kind: .symbolicLink, name: "x", level: 1, symbolicLinkTarget: "escaped")),
             .item(session: 1, .init(kind: .file, name: "x", level: 1, dataSize: 4)),
             .fileData(session: 1, Data("evil".utf8)),
             .end(session: 1, status: 0),
         ])
         let finished = try await events.finished()
-        XCTAssertFalse(FileManager.default.fileExists(atPath: outside.path))
         let top = try XCTUnwrap(finished.url)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: top.appendingPathComponent("escaped").path))
         XCTAssertEqual(try String(contentsOf: top.appendingPathComponent("x 2"), encoding: .utf8), "evil")
+    }
+
+    func testWriterKeepsLinksFromClimbingOutThroughOtherLinks() async throws {
+        let folder = try temporaryFolder()
+        let events = WriterEvents()
+        let writer = DownloadWriter(folder: folder) { events.append($0) }
+        writer.addSession(1)
+        feed(writer, [
+            .item(session: 1, .init(kind: .folder, name: "top", level: 0)),
+            .item(session: 1, .init(kind: .folder, name: "sub", level: 1)),
+            .item(session: 1, .init(kind: .symbolicLink, name: "here", level: 2, symbolicLinkTarget: ".")),
+            .item(session: 1, .init(kind: .symbolicLink, name: "up", level: 2, symbolicLinkTarget: "../sibling")),
+            .item(session: 1, .init(kind: .symbolicLink, name: "out", level: 2, symbolicLinkTarget: "here/../..")),
+            .item(session: 1, .init(kind: .symbolicLink, name: "around", level: 2, symbolicLinkTarget: "here/..")),
+            .end(session: 1, status: 0),
+        ])
+        let finished = try await events.finished()
+        let sub = try XCTUnwrap(finished.url).appendingPathComponent("sub")
+        let manager = FileManager.default
+        XCTAssertEqual(try manager.destinationOfSymbolicLink(atPath: sub.appendingPathComponent("here").path), ".")
+        XCTAssertEqual(try manager.destinationOfSymbolicLink(atPath: sub.appendingPathComponent("up").path), "../sibling")
+        XCTAssertNil(try? manager.destinationOfSymbolicLink(atPath: sub.appendingPathComponent("out").path))
+        XCTAssertNil(try? manager.destinationOfSymbolicLink(atPath: sub.appendingPathComponent("around").path))
+        XCTAssertNotNil(finished.error)
+    }
+
+    /// A file promise moves the folder to whatever name Finder gives it, so
+    /// a link must not find its way back in by the name it was staged under.
+    func testWriterKeepsLinksInsideAFolderSavedUnderAnotherName() async throws {
+        let events = WriterEvents()
+        let writer = DownloadWriter(folder: try temporaryFolder()) { events.append($0) }
+        writer.addSession(1)
+        feed(writer, [
+            .item(session: 1, .init(kind: .folder, name: "top", level: 0)),
+            .item(session: 1, .init(kind: .folder, name: "sub", level: 1)),
+            .item(session: 1, .init(
+                kind: .symbolicLink, name: "back", level: 2, symbolicLinkTarget: "../../top/secret")),
+            .item(session: 1, .init(kind: .symbolicLink, name: "self", level: 1, symbolicLinkTarget: "../top")),
+            .end(session: 1, status: 0),
+        ])
+        let finished = try await events.finished()
+        let staged = try XCTUnwrap(finished.url)
+
+        // Saved as "renamed", next to a "top" that is not part of the download.
+        let manager = FileManager.default
+        let destination = try temporaryFolder()
+        let sibling = destination.appendingPathComponent("top")
+        try manager.createDirectory(at: sibling, withIntermediateDirectories: false)
+        try Data("private".utf8).write(to: sibling.appendingPathComponent("secret"))
+        let saved = destination.appendingPathComponent("renamed")
+        try manager.moveItem(at: staged, to: saved)
+
+        // fileExists follows links: neither may lead into the sibling.
+        let back = saved.appendingPathComponent("sub/back").path
+        let own = saved.appendingPathComponent("self").path
+        XCTAssertFalse(manager.fileExists(atPath: back))
+        XCTAssertFalse(manager.fileExists(atPath: own))
+        XCTAssertNil(try? manager.destinationOfSymbolicLink(atPath: back))
+        XCTAssertNil(try? manager.destinationOfSymbolicLink(atPath: own))
+        XCTAssertNotNil(finished.error)
+    }
+
+    func testOnlyLeadingStepsUpAreTakenInALink() {
+        let top = URL(fileURLWithPath: "/tmp/download/top", isDirectory: true)
+        let sub = top.appendingPathComponent("sub", isDirectory: true)
+        let safe = { (target: String, parent: URL) in
+            DownloadWriter.isSafeLinkTarget(target, in: parent, within: top)
+        }
+        XCTAssertTrue(safe("file", sub))
+        XCTAssertTrue(safe("./file", sub))
+        XCTAssertTrue(safe("../other/file", sub))
+        XCTAssertTrue(safe("..", sub))
+        XCTAssertFalse(safe("../..", sub))
+        XCTAssertFalse(safe("../../top/file", sub), "Back in by a name the saved folder may not keep")
+        XCTAssertFalse(safe("../top", top))
+        XCTAssertFalse(safe("file", top.deletingLastPathComponent()), "A link beside the folder")
+        XCTAssertFalse(safe("d/..", top))
+        XCTAssertFalse(safe("a/../b", sub))
+        XCTAssertFalse(safe("/etc/hosts", sub))
+        XCTAssertFalse(safe("", sub))
+        XCTAssertFalse(safe("d/../\u{0301}x", sub), "A slash hidden inside a character")
     }
 
     func testWriterReportsMacErrors() async throws {

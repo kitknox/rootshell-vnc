@@ -809,9 +809,15 @@ public final class VNCFileTransferController {
         }
     }
 
+    /// Works on scalars: a "/" followed by a combining mark is one character
+    /// that is not "/", but the file system still splits the name there, so a
+    /// Mac could save an item above the download folder.
     nonisolated static func sanitizedName(_ name: String) -> String {
-        let cleaned = name.replacingOccurrences(of: "/", with: ":")
-            .replacingOccurrences(of: "\0", with: "")
+        var scalars = String.UnicodeScalarView()
+        for scalar in name.unicodeScalars where scalar != "\0" {
+            scalars.append(scalar == "/" ? ":" : scalar)
+        }
+        let cleaned = String(scalars)
         return cleaned.isEmpty || cleaned == "." || cleaned == ".." ? "File" : cleaned
     }
 
@@ -1141,6 +1147,33 @@ final class DownloadWriter: @unchecked Sendable {
         reportProgress(force: false)
     }
 
+    /// Whether a relative link target stays inside `root` wherever the
+    /// download is saved. The folder is moved later, under any name, with its
+    /// links as they are: so ".." never climbs above `root`, not even to come
+    /// back in by the name `root` has now. ".." is also taken only at the
+    /// front, where it climbs through folders this writer made: after a
+    /// name, that name may be another link of the same download.
+    static func isSafeLinkTarget(_ target: String, in parent: URL, within root: URL) -> Bool {
+        guard !target.isEmpty, target.utf8.first != UInt8(ascii: "/"), !target.utf8.contains(0) else {
+            return false
+        }
+        let rootFolders = URL(fileURLWithPath: root.path).standardizedFileURL.pathComponents
+        let parentFolders = URL(fileURLWithPath: parent.path).standardizedFileURL.pathComponents
+        guard parentFolders.starts(with: rootFolders) else { return false }
+        var depth = parentFolders.count - rootFolders.count
+        var passedAName = false
+        // Bytes, not characters: see `sanitizedName`.
+        for component in target.utf8.split(separator: UInt8(ascii: "/")) {
+            if component.elementsEqual("..".utf8) {
+                if passedAName || depth == 0 { return false }
+                depth -= 1
+            } else if !component.elementsEqual(".".utf8) {
+                passedAName = true
+            }
+        }
+        return true
+    }
+
     private func open(_ item: AppleFileTransferProtocol.Item, in stream: inout Stream) {
         let level = Int(item.level)
         guard level < stream.folders.count else {
@@ -1175,11 +1208,17 @@ final class DownloadWriter: @unchecked Sendable {
                 stream.remainingResource = item.resourceForkSize
                 if item.dataSize == 0 { closeFile(&stream) }
             case .symbolicLink:
-                // Safe to recreate: names are unique and files are opened
-                // exclusively without following links.
+                // Only links that stay inside the downloaded folder: others
+                // would let a Mac plant links to files of this device.
+                guard let target = item.symbolicLinkTarget,
+                      let root = stream.topLevel,
+                      Self.isSafeLinkTarget(target, in: parent, within: root) else {
+                    stream.skipped.append(name)
+                    return
+                }
                 do {
                     try manager.createSymbolicLink(
-                        atPath: url.path, withDestinationPath: item.symbolicLinkTarget ?? "")
+                        atPath: url.path, withDestinationPath: target)
                 } catch {
                     stream.skipped.append(name)
                     return

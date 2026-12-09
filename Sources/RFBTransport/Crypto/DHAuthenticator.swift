@@ -1,5 +1,6 @@
 import Foundation
 import CommonCrypto
+import CryptoKit
 import BigInt
 import RFBProtocol
 
@@ -12,8 +13,10 @@ import RFBProtocol
 /// 4. Compute sharedSecret = serverPublicKey^privateKey mod prime
 /// 5. MD5-hash the shared secret to get a 16-byte AES key
 /// 6. AES-128-ECB encrypt credentials (username + password, zero-padded to 128 bytes)
-/// 7. Send: clientPublicKey (keyLength bytes) + encrypted credentials (128 bytes)
+/// 7. Send: encrypted credentials (128 bytes) + clientPublicKey (keyLength bytes)
 public struct DHAuthenticator: Authenticator, Sendable {
+
+    private static let supportedKeyLengths = 64...512
 
     private let password: String
     private let username: String
@@ -30,16 +33,32 @@ public struct DHAuthenticator: Authenticator, Sendable {
         // Step 1: Read parameters from server
         let headerData = try await connection.read(exactly: 4)
         let generator = UInt16(headerData[0]) << 8 | UInt16(headerData[1])
-        let keyLength = UInt16(headerData[2]) << 8 | UInt16(headerData[3])
+        let keyLength = Int(UInt16(headerData[2]) << 8 | UInt16(headerData[3]))
+        try Self.validateKeyLength(keyLength)
 
         log.debug("Generator=\(generator), keyLength=\(keyLength)")
 
-        let primeData = try await connection.read(exactly: Int(keyLength))
-        let serverPubKeyData = try await connection.read(exactly: Int(keyLength))
+        let primeData = try await connection.read(exactly: keyLength)
+        let serverPubKeyData = try await connection.read(exactly: keyLength)
 
         let prime = BigUInt(Data(primeData))
         let serverPublicKey = BigUInt(Data(serverPubKeyData))
         let g = BigUInt(generator)
+
+        guard prime.bitWidth >= Self.supportedKeyLengths.lowerBound * 8,
+              prime % 2 == 1,
+              g > 1,
+              g < prime else {
+            throw VNCProtocolError.protocolViolation("Apple DH parameters are invalid")
+        }
+        guard serverPublicKey > 1, serverPublicKey < prime - 1 else {
+            throw VNCProtocolError.protocolViolation("Apple DH server public key is invalid")
+        }
+        // Last, as it is the costly check. Without it a composite modulus
+        // can fix the shared secret whatever the private key is.
+        guard Self.isSafePrime(prime) else {
+            throw VNCProtocolError.protocolViolation("Apple DH modulus is not a safe prime")
+        }
 
         log.debug("Received server prime and public key")
 
@@ -53,8 +72,7 @@ public struct DHAuthenticator: Authenticator, Sendable {
         let sharedSecret = serverPublicKey.power(privateKey, modulus: prime)
 
         // Step 5: MD5-hash the shared secret to get AES key
-        let secretData = sharedSecret.serialize()
-        let aesKey = md5(secretData)
+        let aesKey = try Self.deriveSessionKey(from: sharedSecret, keyLength: keyLength)
 
         log.debug("Computed shared secret and AES key")
 
@@ -83,10 +101,10 @@ public struct DHAuthenticator: Authenticator, Sendable {
         // (per Apple's wire format: rfb_apple_dh_client_msg)
         var clientPubKeyData = clientPublicKey.serialize()
         // Pad to keyLength with leading zeros if needed
-        if clientPubKeyData.count < Int(keyLength) {
-            var padded = Data(count: Int(keyLength))
-            let offset = Int(keyLength) - clientPubKeyData.count
-            padded.replaceSubrange(offset..<Int(keyLength), with: clientPubKeyData)
+        if clientPubKeyData.count < keyLength {
+            var padded = Data(count: keyLength)
+            let offset = keyLength - clientPubKeyData.count
+            padded.replaceSubrange(offset..<keyLength, with: clientPubKeyData)
             clientPubKeyData = padded
         }
 
@@ -101,13 +119,53 @@ public struct DHAuthenticator: Authenticator, Sendable {
 
     // MARK: - Private
 
-    /// Compute MD5 hash of the given data, returning 16 bytes.
-    private func md5(_ data: Data) -> Data {
-        var hash = [UInt8](repeating: 0, count: Int(CC_MD5_DIGEST_LENGTH))
-        data.withUnsafeBytes { ptr in
-            _ = CC_MD5(ptr.baseAddress, CC_LONG(data.count), &hash)
+    static func deriveSessionKey(from sharedSecret: BigUInt, keyLength: Int) throws -> Data {
+        try validateKeyLength(keyLength)
+        let serialized = sharedSecret.serialize()
+        guard serialized.count <= keyLength else {
+            throw VNCProtocolError.protocolViolation("Apple DH shared secret exceeds the negotiated key length")
         }
-        return Data(hash)
+        var fixedWidthSecret = Data(repeating: 0, count: keyLength)
+        fixedWidthSecret.replaceSubrange((keyLength - serialized.count)..<keyLength, with: serialized)
+        // Apple DH specifies MD5 here; retain it only for wire compatibility.
+        return Data(Insecure.MD5.hash(data: fixedWidthSecret))
+    }
+
+    /// SHA-256 of the moduli of the MODP groups that fit `supportedKeyLengths`:
+    /// RFC 2409 groups 1 and 2, RFC 3526 groups 5, 14, 15 and 16. They are
+    /// safe primes, so they skip the primality tests. macOS sends group 16.
+    private static let knownSafePrimeDigests: Set<String> = [
+        "b52ba6a3026520a6c49d37e4587601801bee500123b3259b6bf03e7cecc3e63d",
+        "3f35a3f5f6c4376a744acad409bb22f8d897f949d2311d885adaa890981b67a0",
+        "64fcc83ec403930bf18393dbc883ccaa1fbb08ac876f77f7aa99748ca945019b",
+        "d66436f79bbd6b2e38c0ffbd079be904d2641415e2e67140e09448be9a60890e",
+        "48cf8b092fbce4359d9871abf74f98e25b6163379eaa15cd9087e800c6d1c55c",
+        "4ee95187682bcb230ad26a95205f6920e84708f6251b3894329b09ec23919e33",
+    ]
+
+    static func isKnownSafePrime(_ modulus: BigUInt) -> Bool {
+        let digest = SHA256.hash(data: modulus.serialize())
+        return knownSafePrimeDigests.contains(digest.map { String(format: "%02x", $0) }.joined())
+    }
+
+    /// Whether `modulus` and (modulus - 1) / 2 are both prime. Every public
+    /// key from 2 to modulus - 2 then has a large order, so the shared secret
+    /// cannot be confined to a few values.
+    static func isSafePrime(_ modulus: BigUInt) -> Bool {
+        if isKnownSafePrime(modulus) { return true }
+        // The server chose the number: random bases, and enough of them.
+        let rounds = 20
+        return modulus % 4 == 3
+            && ((modulus - 1) / 2).isPrime(rounds: rounds)
+            && modulus.isPrime(rounds: rounds)
+    }
+
+    private static func validateKeyLength(_ keyLength: Int) throws {
+        guard supportedKeyLengths.contains(keyLength) else {
+            throw VNCProtocolError.protocolViolation(
+                "Apple DH key length must be between \(supportedKeyLengths.lowerBound) "
+                    + "and \(supportedKeyLengths.upperBound) bytes")
+        }
     }
 
     /// AES-128-ECB encrypt data. Data length must be a multiple of 16.
