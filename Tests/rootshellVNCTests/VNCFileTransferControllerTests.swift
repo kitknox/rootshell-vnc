@@ -146,6 +146,42 @@ final class VNCFileTransferControllerTests: XCTestCase {
         XCTAssertNotNil(finished.error)
     }
 
+    /// A file promise moves the folder to whatever name Finder gives it, so
+    /// a link must not find its way back in by the name it was staged under.
+    func testWriterKeepsLinksInsideAFolderSavedUnderAnotherName() async throws {
+        let events = WriterEvents()
+        let writer = DownloadWriter(folder: try temporaryFolder()) { events.append($0) }
+        writer.addSession(1)
+        feed(writer, [
+            .item(session: 1, .init(kind: .folder, name: "top", level: 0)),
+            .item(session: 1, .init(kind: .folder, name: "sub", level: 1)),
+            .item(session: 1, .init(
+                kind: .symbolicLink, name: "back", level: 2, symbolicLinkTarget: "../../top/secret")),
+            .item(session: 1, .init(kind: .symbolicLink, name: "self", level: 1, symbolicLinkTarget: "../top")),
+            .end(session: 1, status: 0),
+        ])
+        let finished = try await events.finished()
+        let staged = try XCTUnwrap(finished.url)
+
+        // Saved as "renamed", next to a "top" that is not part of the download.
+        let manager = FileManager.default
+        let destination = try temporaryFolder()
+        let sibling = destination.appendingPathComponent("top")
+        try manager.createDirectory(at: sibling, withIntermediateDirectories: false)
+        try Data("private".utf8).write(to: sibling.appendingPathComponent("secret"))
+        let saved = destination.appendingPathComponent("renamed")
+        try manager.moveItem(at: staged, to: saved)
+
+        // fileExists follows links: neither may lead into the sibling.
+        let back = saved.appendingPathComponent("sub/back").path
+        let own = saved.appendingPathComponent("self").path
+        XCTAssertFalse(manager.fileExists(atPath: back))
+        XCTAssertFalse(manager.fileExists(atPath: own))
+        XCTAssertNil(try? manager.destinationOfSymbolicLink(atPath: back))
+        XCTAssertNil(try? manager.destinationOfSymbolicLink(atPath: own))
+        XCTAssertNotNil(finished.error)
+    }
+
     func testOnlyLeadingStepsUpAreTakenInALink() {
         let top = URL(fileURLWithPath: "/tmp/download/top", isDirectory: true)
         let sub = top.appendingPathComponent("sub", isDirectory: true)
@@ -157,6 +193,9 @@ final class VNCFileTransferControllerTests: XCTestCase {
         XCTAssertTrue(safe("../other/file", sub))
         XCTAssertTrue(safe("..", sub))
         XCTAssertFalse(safe("../..", sub))
+        XCTAssertFalse(safe("../../top/file", sub), "Back in by a name the saved folder may not keep")
+        XCTAssertFalse(safe("../top", top))
+        XCTAssertFalse(safe("file", top.deletingLastPathComponent()), "A link beside the folder")
         XCTAssertFalse(safe("d/..", top))
         XCTAssertFalse(safe("a/../b", sub))
         XCTAssertFalse(safe("/etc/hosts", sub))
