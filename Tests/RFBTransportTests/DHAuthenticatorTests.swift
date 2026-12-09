@@ -31,16 +31,52 @@ final class DHAuthenticatorTests: XCTestCase {
     }
 
     func testRejectsAnInvalidGeneratorBeforeComputingTheSharedSecret() async {
-        await assertProtocolViolation(
-            for: wideChallenge(generator: 1, serverPublicKey: padded(2)))
+        await assertProtocolViolation(for: peer.challenge(generator: 1))
     }
 
     func testRejectsServerPublicKeyAtModulusMinusOne() async {
-        var publicKey = Data(repeating: 0xff, count: 64)
-        publicKey[63] = 0xfe
         await assertProtocolViolation(
-            for: wideChallenge(generator: 2, serverPublicKey: publicKey))
+            for: peer.challenge(publicKey: peer.padded(peer.modulus - 1)))
     }
+
+    /// 2^511 + 2^255 times itself is itself modulo 2^512 - 1, so it would be
+    /// the shared secret whatever the client's private key.
+    func testRejectsACompositeModulusThatFixesTheSharedSecret() async {
+        var challenge = header(generator: 2, keyLength: 64)
+        challenge.append(Data(repeating: 0xff, count: 64))
+        challenge.append(Data((0..<64).map { $0 % 32 == 0 ? 0x80 : 0 }))
+        await assertProtocolViolation(for: challenge)
+    }
+
+    func testRejectsAPrimeModulusThatIsNotSafe() async {
+        await assertProtocolViolation(for: AppleDHTestPeer.primeThatIsNotSafe.challenge())
+    }
+
+    func testKnownGroupIsASafePrime() {
+        let modulus = AppleDHTestPeer.rfc2409Group1.modulus
+        XCTAssertTrue(DHAuthenticator.isKnownSafePrime(modulus))
+        XCTAssertTrue(modulus.isPrime(rounds: 4))
+        XCTAssertTrue(((modulus - 1) / 2).isPrime(rounds: 4))
+        XCTAssertFalse(DHAuthenticator.isKnownSafePrime(peer.modulus))
+        XCTAssertTrue(DHAuthenticator.isSafePrime(peer.modulus))
+    }
+
+    func testDerivesTheSessionKeyThePeerDerives() async throws {
+        for peer in [AppleDHTestPeer.rfc2409Group1, .unlistedSafePrime] {
+            let connection = ScriptedRFBConnection()
+            await connection.enqueueServerBytes(peer.challenge())
+            let result = try await DHAuthenticator(username: "kit", password: "secret")
+                .authenticate(connection: connection)
+
+            let response = await connection.sentBytes()
+            XCTAssertEqual(result.appleSessionKey, try XCTUnwrap(peer.sessionKey(fromResponse: response)))
+            let credentials = try XCTUnwrap(peer.credentials(fromResponse: response))
+            XCTAssertEqual(credentials.username, "kit")
+            XCTAssertEqual(credentials.password, "secret")
+        }
+    }
+
+    private let peer = AppleDHTestPeer.unlistedSafePrime
 
     private func header(generator: UInt16, keyLength: UInt16) -> Data {
         Data([
@@ -53,15 +89,6 @@ final class DHAuthenticatorTests: XCTestCase {
         var data = Data(repeating: 0, count: 63)
         data.append(value)
         return data
-    }
-
-    private func wideChallenge(generator: UInt16, serverPublicKey: Data) -> Data {
-        var challenge = header(generator: generator, keyLength: 64)
-        // This 512-bit odd boundary value only exercises parameter guards;
-        // the tests reject before any modular exponentiation is attempted.
-        challenge.append(Data(repeating: 0xff, count: 64))
-        challenge.append(serverPublicKey)
-        return challenge
     }
 
     private func assertProtocolViolation(for challenge: Data) async {
