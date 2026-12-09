@@ -242,6 +242,31 @@ struct RemoteViewportState: Equatable, Sendable {
             y: frame.minY + point.y / framebufferSize.height * frame.height)
     }
 
+    /// Pans just enough to reveal an off-screen framebuffer point, even at
+    /// fit scale where a manually panned viewport can hide part of the desktop.
+    @discardableResult
+    mutating func revealFramebufferPoint(
+        _ framebufferPoint: CGPoint,
+        viewSize: CGSize,
+        framebufferSize: CGSize
+    ) -> Bool {
+        guard let point = viewPoint(
+            forFramebufferPoint: framebufferPoint,
+            viewSize: viewSize,
+            framebufferSize: framebufferSize
+        ), !CGRect(origin: .zero, size: viewSize).contains(point),
+           let visible = nearestVisibleViewPoint(
+            to: point,
+            viewSize: viewSize,
+            framebufferSize: framebufferSize
+           ) else { return false }
+
+        let previousOffset = offset
+        pan(by: CGSize(width: visible.x - point.x, height: visible.y - point.y),
+            viewSize: viewSize, framebufferSize: framebufferSize)
+        return offset != previousOffset
+    }
+
     /// How many framebuffer pixels one view point covers at the current zoom,
     /// the conversion factor relative pointer motion needs to stay tied to
     /// finger travel on glass.

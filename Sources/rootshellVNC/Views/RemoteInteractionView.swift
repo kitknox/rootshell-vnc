@@ -3583,7 +3583,7 @@ final class RemoteInputUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate,
             momentumCatchPending = false
             momentumCatchTimestamp = 0
             beginTrackpadStroke(from: .zero)
-            recenterTrackpadCursorIfOffscreen()
+            revealTrackpadCursorIfOffscreen()
             if moveTrackpadCursor(to: recognizer.translation) {
                 sendTrackpadPointer(buttonHeld: false)
             }
@@ -3594,7 +3594,7 @@ final class RemoteInputUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate,
         case (.scroll, .ended), (.scroll, .cancelled):
             trackpadVelocity.reset()
         case (.drag, .began):
-            recenterTrackpadCursorIfOffscreen()
+            revealTrackpadCursorIfOffscreen()
             guard let point = trackpadWirePoint() else { return }
             // Movement under the slop before the hold committed was noise, not
             // intent: start the drag from where the finger rests.
@@ -3733,7 +3733,7 @@ final class RemoteInputUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate,
               directTouchRecognizer.state == .began
                 || directTouchRecognizer.state == .changed else { return }
         beginTrackpadStroke(from: directTouchRecognizer.translation)
-        recenterTrackpadCursorIfOffscreen()
+        revealTrackpadCursorIfOffscreen()
     }
 
     /// Folds the recognizer's cumulative translation into the cursor and
@@ -3862,18 +3862,18 @@ final class RemoteInputUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate,
             y: framebufferSize.height / 2)
     }
 
-    /// A pinch, or a mode switch made while zoomed elsewhere, can leave the
-    /// cursor off the visible desktop, where the user has nothing to aim
-    /// with. Bring it back before the stroke rather than after it.
-    private func recenterTrackpadCursorIfOffscreen() {
+    /// A pinch or layout change can leave the cursor outside the viewport.
+    /// Reveal it before the stroke without moving the actual remote pointer.
+    private func revealTrackpadCursorIfOffscreen() {
         makeTrackpadModelIfNeeded()
-        guard var model = trackpadModel else { return }
-        if let viewPoint = trackpadCursorViewPoint(),
-           bounds.contains(viewPoint) {
-            return
+        guard let trackpadModel else { return }
+        if viewport.revealFramebufferPoint(
+            trackpadModel.position,
+            viewSize: bounds.size,
+            framebufferSize: framebufferSize
+        ) {
+            onViewportChange?(viewport)
         }
-        model.place(at: visibleCenterFramebufferPosition())
-        trackpadModel = model
     }
 
     private func prepareDragEngageFeedback() {
@@ -3963,7 +3963,7 @@ final class RemoteInputUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate,
         switch recognizer.state {
         case .began:
             if usesTrackpad {
-                recenterTrackpadCursorIfOffscreen()
+                revealTrackpadCursorIfOffscreen()
                 guard let point = trackpadWirePoint() else { return }
                 beginTrackpadStroke(from: recognizer.translation)
                 lastKnownFramebufferPoint = point
