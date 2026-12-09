@@ -235,6 +235,11 @@ public enum SessionEvent: Sendable {
     /// records are accumulated for the enclosing framebuffer update first.
     case appleDisplayLayout([AppleDisplayInfo])
 
+    /// A one-display Standard session now shows this Apple display. Comes
+    /// before the update that resizes to it and before the layout event of
+    /// the same update.
+    case appleActiveDisplay(UInt32)
+
     /// Apple Login Window and lock-screen state changed.
     case appleRemoteSessionState(AppleRemoteSessionState)
 
@@ -574,9 +579,24 @@ public actor TransportSession {
     /// session. Nil, or an ID the server does not announce, means the first
     /// announced display.
     private var preferredAppleDisplayID: UInt32?
-    /// The display a running session asked for with SetDisplay,
-    /// until the server's display layout confirms it.
-    private var unconfirmedAppleDisplay: AppleDisplayInfo?
+    /// The one SetDisplay of a running session that the server has not
+    /// answered yet. An answer is a display layout, which does not name the
+    /// display asked for, so a second request waits until this one settles.
+    private var appleDisplaySwitch: AppleDisplaySwitch?
+    /// The display a one-display Standard session shows, as the transport
+    /// last chose or adopted it. The preference can differ: a switch is on
+    /// its way, or the chosen display is not attached.
+    private var activeAppleDisplayID: UInt32?
+    /// The physical displays the Mac last announced on the RFB stream.
+    private var knownAppleDisplayLayout: [AppleDisplayInfo] = []
+    /// Set from a FramebufferUpdate header until the update is handed on.
+    private var readingFramebufferUpdate = false
+    /// The answer timeout passed while an update was being read: adopt the
+    /// switch once that update is handed on, so it keeps the old geometry.
+    private var unansweredAppleDisplaySwitchDue = false
+    /// The answer to a switch no longer listed its display: ask for one
+    /// that is there once the update is handed on.
+    private var replacesGoneAppleDisplay = false
     /// The Mac announced one display, so no SetDisplay was sent.
     private var followsSoleAppleDisplay = false
     /// Counts SetDisplay requests, so a late fallback for an old
@@ -2846,6 +2866,8 @@ public actor TransportSession {
     }
 
     private func handleFramebufferUpdate() async throws {
+        readingFramebufferUpdate = true
+        defer { readingFramebufferUpdate = false }
         // padding(1) + numberOfRectangles(2) = 3 bytes
         let headerData = try await readControlChannel(exactly: 3)
         let rectCount = UInt16(headerData[headerData.startIndex + 1]) << 8
@@ -3126,6 +3148,7 @@ public actor TransportSession {
                         sentAppleMediaInitialSetDisplay = true
                     } else if let chosenDisplay = preferredAppleDisplay(
                         in: displayInfos) {
+                        knownAppleDisplayLayout = displayInfos
                         try await selectAddedAppleDisplayIfNeeded(
                             chosenDisplay,
                             announcedDisplayCount: displayInfos.count)
@@ -3193,11 +3216,18 @@ public actor TransportSession {
             }
         }
 
-        // The classic records did not include the chosen display.
-        if preferredAppleDisplayID != nil,
-           let fallbackDisplay = classicAppleDisplayLayout.first {
-            try await sendAppleStandardDisplaySelectionIfNeeded(
-                display: fallbackDisplay)
+        if !classicAppleDisplayLayout.isEmpty {
+            // The classic records did not include the chosen display.
+            if preferredAppleDisplayID != nil,
+               let fallbackDisplay = classicAppleDisplayLayout.first {
+                try await sendAppleStandardDisplaySelectionIfNeeded(
+                    display: fallbackDisplay)
+            }
+            // Older servers answer SetDisplay with classic records.
+            if completeAppleDisplayLayout == nil {
+                knownAppleDisplayLayout = classicAppleDisplayLayout
+                confirmAppleDisplaySwitch(classicAppleDisplayLayout)
+            }
         }
 
         if let selectedDisplayResize = pendingSelectedDisplayResize {
@@ -3325,6 +3355,13 @@ public actor TransportSession {
             pendingAsyncStreamFramebufferUpdates += 1
             continuation?.yield(.framebufferUpdate(rectsWithData))
         }
+        // From here on a resize lands after this update.
+        readingFramebufferUpdate = false
+        if unansweredAppleDisplaySwitchDue {
+            unansweredAppleDisplaySwitchDue = false
+            await adoptUnansweredAppleDisplaySwitch()
+        }
+        try await followPreferredAppleDisplayIfNeeded()
         if announcesStandardStreamEncryption {
             announcesStandardStreamEncryption = false
             continuation?.yield(.standardStreamEncrypted)
@@ -4250,6 +4287,7 @@ public actor TransportSession {
             // caches while it is satisfying the initial full-frame request,
             // which can leave it returning DisplayInfo2 indefinitely.
             followsSoleAppleDisplay = true
+            noteActiveAppleDisplay(displayID)
             log.info("Using Apple server default for sole announced display ID \(displayID)")
             return
         }
@@ -4260,6 +4298,7 @@ public actor TransportSession {
         try await sendClientPayload(appleSetDisplayMessage(
             isGlobal: false,
             displayID: displayID))
+        noteActiveAppleDisplay(displayID)
         log.info("Selected Apple display ID \(displayID)")
 
         // The server now encodes only this display, at its own size. Without
@@ -4308,6 +4347,10 @@ public actor TransportSession {
     /// display layout: `confirmAppleDisplaySwitch` then adopts the new size
     /// and asks for the whole picture.
     ///
+    /// One request is on its way at a time, because an answer does not name
+    /// the display asked for. A choice made meanwhile becomes the preference,
+    /// and the session follows it once the request on its way settles.
+    ///
     /// Returns false when nothing was sent: High Performance, an all-displays
     /// or virtual-display session, a server that is not a Mac, or a display
     /// without a usable size.
@@ -4315,50 +4358,133 @@ public actor TransportSession {
     public func selectAppleDisplay(
         _ display: AppleDisplayInfo
     ) async throws -> Bool {
-        guard !isDisconnecting,
-              !requestAppleMediaStream,
-              requestedDisplayCount == 1,
-              !requestsVirtualDisplays,
-              stateMachine.negotiatedVersion?.isApple == true,
-              display.width > 0, display.height > 0,
-              display.width <= UInt32(UInt16.max),
-              display.height <= UInt32(UInt16.max) else { return false }
+        guard canSwitchAppleDisplay(to: display) else { return false }
         preferredAppleDisplayID = display.displayIndex
+        try await requestAppleDisplay(display)
+        return true
+    }
+
+    private func canSwitchAppleDisplay(to display: AppleDisplayInfo) -> Bool {
+        !isDisconnecting
+            && !requestAppleMediaStream
+            && requestedDisplayCount == 1
+            && !requestsVirtualDisplays
+            && stateMachine.negotiatedVersion?.isApple == true
+            && display.width > 0 && display.height > 0
+            && display.width <= UInt32(UInt16.max)
+            && display.height <= UInt32(UInt16.max)
+    }
+
+    /// Ask for a display without changing the user's choice: the session's
+    /// own requests (a hot-plugged screen, a display that went away) must
+    /// not replace a chosen display that is not attached yet.
+    private func requestAppleDisplay(_ display: AppleDisplayInfo) async throws {
+        guard canSwitchAppleDisplay(to: display) else { return }
+        if let switching = appleDisplaySwitch {
+            log.info(
+                "Will show Apple display ID \(preferredAppleDisplayID ?? display.displayIndex) "
+                    + "after the switch to \(switching.display.displayIndex)")
+            return
+        }
+        try await startAppleDisplaySwitch(display)
+    }
+
+    private struct AppleDisplaySwitch {
+        let display: AppleDisplayInfo
+        let generation: UInt64
+        /// False while SetDisplay is being written: a display list read
+        /// meanwhile was not an answer to it.
+        var answerable = false
+        /// The answer timed out and the display was adopted without it. The
+        /// answer can still come; until it does (or the grace period ends) a
+        /// second SetDisplay would take it as its own.
+        var adopted = false
+    }
+
+    private func startAppleDisplaySwitch(
+        _ display: AppleDisplayInfo
+    ) async throws {
         sentAppleMediaInitialSetDisplay = true
         followsSoleAppleDisplay = false
-        unconfirmedAppleDisplay = nil
+        unansweredAppleDisplaySwitchDue = false
+        replacesGoneAppleDisplay = false
         appleDisplaySwitchGeneration &+= 1
         let generation = appleDisplaySwitchGeneration
-        try await sendClientPayload(appleSetDisplayMessage(
-            isGlobal: false, displayID: display.displayIndex))
-        // Wait for the answer only from now on: a display list read while the
-        // request was being sent was not an answer to it. A missed answer
-        // costs the fallback's delay, nothing more.
-        guard generation == appleDisplaySwitchGeneration else { return true }
-        unconfirmedAppleDisplay = display
+        appleDisplaySwitch = AppleDisplaySwitch(
+            display: display, generation: generation)
+        do {
+            try await sendClientPayload(appleSetDisplayMessage(
+                isGlobal: false, displayID: display.displayIndex))
+        } catch {
+            if appleDisplaySwitch?.generation == generation {
+                appleDisplaySwitch = nil
+            }
+            throw error
+        }
+        guard appleDisplaySwitch?.generation == generation else { return }
+        // A missed answer costs the fallback's delay, nothing more.
+        appleDisplaySwitch?.answerable = true
         log.info("Asked for Apple display ID \(display.displayIndex)")
         Task { [weak self] in
             try? await Task.sleep(for: Self.appleDisplaySwitchAnswerTimeout)
-            await self?.adoptUnansweredAppleDisplaySwitch(generation)
+            await self?.appleDisplaySwitchAnswerTimedOut(generation)
         }
-        return true
     }
 
     /// The Mac answered every SetDisplay in a recorded log within 25 ms.
     static let appleDisplaySwitchAnswerTimeout = Duration.seconds(1)
+    /// How long after the timeout a late answer is still waited for before
+    /// the next SetDisplay goes out.
+    static let appleDisplaySwitchLateAnswerGrace = Duration.seconds(2)
+
+    private func appleDisplaySwitchAnswerTimedOut(_ generation: UInt64) async {
+        guard let switching = appleDisplaySwitch,
+              switching.generation == generation,
+              switching.answerable, !switching.adopted,
+              !isDisconnecting else { return }
+        if readingFramebufferUpdate {
+            // The update being read may still show the old display.
+            unansweredAppleDisplaySwitchDue = true
+            return
+        }
+        await adoptUnansweredAppleDisplaySwitch()
+    }
+
+    private func appleDisplaySwitchLateAnswerGraceEnded(
+        _ generation: UInt64
+    ) async {
+        guard let switching = appleDisplaySwitch,
+              switching.generation == generation,
+              switching.adopted,
+              !isDisconnecting else { return }
+        appleDisplaySwitch = nil
+        log.info(
+            "No late answer for Apple display ID \(switching.display.displayIndex)")
+        try? await followPreferredAppleDisplayIfNeeded()
+    }
 
     /// No display list came after SetDisplay: switch anyway, as before
-    /// 2026-11-27. Updates of the old display can no longer be on the way.
-    private func adoptUnansweredAppleDisplaySwitch(_ generation: UInt64) async {
-        guard generation == appleDisplaySwitchGeneration, !isDisconnecting,
-              let display = unconfirmedAppleDisplay else { return }
-        unconfirmedAppleDisplay = nil
+    /// 2026-11-27. Runs between updates, so every update the reader already
+    /// handed on keeps the old geometry.
+    private func adoptUnansweredAppleDisplaySwitch() async {
+        guard let switching = appleDisplaySwitch,
+              switching.answerable, !switching.adopted,
+              !isDisconnecting else { return }
+        // Still on its way until a late answer or the grace period ends.
+        appleDisplaySwitch?.adopted = true
+        let generation = switching.generation
+        Task { [weak self] in
+            try? await Task.sleep(for: Self.appleDisplaySwitchLateAnswerGrace)
+            await self?.appleDisplaySwitchLateAnswerGraceEnded(generation)
+        }
+        let display = switching.display
         let width = UInt16(display.width)
         let height = UInt16(display.height)
         log.warning(
             "No display list after SetDisplay; switching to Apple display ID "
                 + "\(display.displayIndex) anyway: \(width)x\(height)")
         usesDeferredAppleDisplayLayout = false
+        noteActiveAppleDisplay(display.displayIndex)
         if width != fbWidth || height != fbHeight {
             fbWidth = width
             fbHeight = height
@@ -4401,7 +4527,34 @@ public actor TransportSession {
         guard followsSoleAppleDisplay, announcedDisplayCount > 1 else { return }
         followsSoleAppleDisplay = false
         log.info("The Mac now has \(announcedDisplayCount) displays")
-        try await selectAppleDisplay(display)
+        try await requestAppleDisplay(display)
+    }
+
+    /// Show the chosen display once nothing else is on its way: a choice
+    /// made during a switch, or a chosen display that was not attached when
+    /// the session picked another and that the Mac announces now. A switch
+    /// whose display went away asks for the first display instead.
+    private func followPreferredAppleDisplayIfNeeded() async throws {
+        guard appleDisplaySwitch == nil,
+              !followsSoleAppleDisplay,
+              let activeID = activeAppleDisplayID else { return }
+        if let preferredID = preferredAppleDisplayID,
+           preferredID != activeID,
+           let display = knownAppleDisplayLayout.first(where: {
+               $0.displayIndex == preferredID
+           }) {
+            log.info(
+                "Following the chosen Apple display ID \(preferredID) "
+                    + "from \(activeID)")
+            try await requestAppleDisplay(display)
+        } else if replacesGoneAppleDisplay {
+            replacesGoneAppleDisplay = false
+            guard let display = knownAppleDisplayLayout.first(where: {
+                canSwitchAppleDisplay(to: $0)
+            }) else { return }
+            log.info("Asking for the first Apple display ID \(display.displayIndex)")
+            try await requestAppleDisplay(display)
+        }
     }
 
     /// The server's first display layout after SetDisplay: what follows shows
@@ -4409,15 +4562,30 @@ public actor TransportSession {
     /// and the full request after the resize (the framebuffer and the Mac's
     /// change-gated updates still hold the old display, even at the same size).
     private func confirmAppleDisplaySwitch(_ displays: [AppleDisplayInfo]) {
-        guard let asked = unconfirmedAppleDisplay else { return }
-        unconfirmedAppleDisplay = nil
-        appleDisplaySwitchGeneration &+= 1
-        let display = displays.first {
+        guard let switching = appleDisplaySwitch,
+              switching.answerable else { return }
+        appleDisplaySwitch = nil
+        unansweredAppleDisplaySwitchDue = false
+        let asked = switching.display
+        if switching.adopted {
+            // The late answer to a switch the timeout already adopted.
+            log.info("Late answer for Apple display ID \(asked.displayIndex)")
+            return
+        }
+        guard let display = displays.first(where: {
             $0.displayIndex == asked.displayIndex
                 && $0.width > 0 && $0.height > 0
                 && $0.width <= UInt32(UInt16.max)
                 && $0.height <= UInt32(UInt16.max)
-        } ?? asked
+        }) else {
+            // The display went away: what the Mac shows now is unknown, so
+            // keep the current geometry and name a display that is there.
+            log.warning(
+                "Apple display ID \(asked.displayIndex) is gone; keeping "
+                    + "\(fbWidth)x\(fbHeight) until another display is shown")
+            replacesGoneAppleDisplay = true
+            return
+        }
         let width = UInt16(display.width)
         let height = UInt16(display.height)
         usesDeferredAppleDisplayLayout = false
@@ -4425,9 +4593,15 @@ public actor TransportSession {
             x: 0, y: 0, width: width, height: height,
             encoding: .desktopSize)
         fullFramebufferRequestPending = true
+        noteActiveAppleDisplay(display.displayIndex)
         log.info(
             "Switched to Apple display ID \(display.displayIndex): "
                 + "\(width)x\(height) in place of \(fbWidth)x\(fbHeight)")
+    }
+
+    private func noteActiveAppleDisplay(_ displayID: UInt32) {
+        activeAppleDisplayID = displayID
+        continuation?.yield(.appleActiveDisplay(displayID))
     }
 
     private func resetAppleDCTBootstrapCoverage() {

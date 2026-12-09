@@ -860,13 +860,20 @@ public final class VNCSession {
     private(set) var remoteDisplayRegions: [CGRect] = [] {
         didSet {
             // No regions means a retired layout.
-            if remoteDisplayRegions.isEmpty, !appleDisplayLayout.isEmpty {
-                appleDisplayLayout = []
+            if remoteDisplayRegions.isEmpty {
+                if !appleDisplayLayout.isEmpty { appleDisplayLayout = [] }
+                activeAppleDisplayID = nil
             }
         }
     }
     /// The Mac's displays as announced (primary first).
     private var appleDisplayLayout: [AppleDisplayInfo] = []
+    /// The last display choice on its way to the transport.
+    private var remoteDisplaySelectionTask: Task<Void, Never>?
+    /// The display the transport shows in a one-display Standard session.
+    /// It lags the preference while a switch is on its way, and differs from
+    /// it while the chosen display is not attached.
+    private var activeAppleDisplayID: UInt32?
     /// Leading announced displays to present. The combined mode spans every
     /// display the server announces, not a fixed pair.
     private var presentedDisplayCount: Int {
@@ -1661,8 +1668,20 @@ public final class VNCSession {
         guard configuration.displayCount == 1,
               configuration.displaySizingMode == .remoteDisplay else { return nil }
         let displays = remoteDisplays
-        let chosen = displays.first { $0.id == standardPreferredDisplayID }
-        return (chosen ?? displays.first)?.id
+        let shown = displays.first { $0.id == shownAppleDisplayID }
+        return (shown ?? displays.first)?.id
+    }
+
+    /// The display the transport shows, or before it said so the chosen one.
+    private var shownAppleDisplayID: UInt32? {
+        activeAppleDisplayID ?? standardPreferredDisplayID
+    }
+
+    /// The transport now shows this display: present its region.
+    func noteActiveAppleDisplay(_ displayID: UInt32) async {
+        activeAppleDisplayID = displayID
+        guard !appleDisplayLayout.isEmpty else { return }
+        await updateRemoteDisplayRegions(appleDisplayLayout)
     }
 
     /// The chosen display, for Standard only. High Performance always shows
@@ -1687,8 +1706,11 @@ public final class VNCSession {
     /// - Returns: `true` when the switch started.
     @discardableResult
     public func selectRemoteDisplay(id: UInt32) -> Bool {
+        // A display that is shown and chosen needs nothing. One that is shown
+        // while a switch away from it is on its way is a new choice.
         guard canSelectRemoteDisplay,
-              id != selectedRemoteDisplayID,
+              id != selectedRemoteDisplayID
+                || id != (configuration.preferredDisplayID ?? id),
               let display = appleDisplayLayout.first(where: { $0.displayIndex == id })
         else { return false }
         var next = configuration
@@ -1698,7 +1720,11 @@ public final class VNCSession {
         configuration = next
         // The switch sets the framebuffer geometry from now on.
         acceptsDeferredAppleDisplayGeometry = false
-        Task { [weak self] in
+        // The transport takes choices in the order they were made: the last
+        // one is what the session ends on.
+        let previousSelection = remoteDisplaySelectionTask
+        remoteDisplaySelectionTask = Task { [weak self] in
+            await previousSelection?.value
             guard let self, self.transportSession === transport else { return }
             // The Mac's answer to the request brings the new display region.
             do {
@@ -1707,7 +1733,8 @@ public final class VNCSession {
                 self.logger.warning(
                     "Could not switch the display: \(error.localizedDescription)")
             }
-            guard self.transportSession === transport else { return }
+            guard self.transportSession === transport,
+                  self.configuration.preferredDisplayID == id else { return }
             self.configuration.preferredDisplayID = previousID
             await self.updateRemoteDisplayRegions(self.appleDisplayLayout)
         }
@@ -2360,6 +2387,9 @@ public final class VNCSession {
             noteAppleServerProtocolObserved()
             await updateRemoteDisplayRegions(displays)
 
+        case .appleActiveDisplay(let displayID):
+            await noteActiveAppleDisplay(displayID)
+
         case .appleRemoteSessionState(let state):
             noteAppleServerProtocolObserved()
             handleAppleRemoteSessionState(state)
@@ -2553,7 +2583,7 @@ public final class VNCSession {
         var ordered = displays
         if configuration.displayCount == 1,
            let chosen = ordered.firstIndex(where: {
-               $0.displayIndex == standardPreferredDisplayID
+               $0.displayIndex == shownAppleDisplayID
            }) {
             ordered.insert(ordered.remove(at: chosen), at: 0)
         }

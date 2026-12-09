@@ -78,6 +78,33 @@ final class RemoteDisplaySelectionTests: XCTestCase {
         XCTAssertEqual(session.remoteDisplays.count, 2)
     }
 
+    /// A switch adopted without a layout answer still moves the presented
+    /// region to the display the transport now shows.
+    func testTheShownDisplayLeadsThePresentedRegions() async {
+        let session = session(preferred: nil)
+        await session.updateRemoteDisplayRegions(displays)
+
+        await session.noteActiveAppleDisplay(7)
+
+        XCTAssertEqual(session.selectedRemoteDisplayID, 7)
+        XCTAssertEqual(
+            session.remoteDisplayRegions.first,
+            CGRect(x: 2560, y: 0, width: 1920, height: 1080))
+    }
+
+    /// The chosen display is not the one shown (not attached, or a switch
+    /// is on its way): the session reports and presents the shown one.
+    func testTheShownDisplayWinsOverTheChosenOne() async {
+        let session = session(preferred: 7)
+        await session.noteActiveAppleDisplay(1)
+        await session.updateRemoteDisplayRegions(displays)
+
+        XCTAssertEqual(session.selectedRemoteDisplayID, 1)
+        XCTAssertEqual(
+            session.remoteDisplayRegions.first,
+            CGRect(x: 0, y: 0, width: 2560, height: 1440))
+    }
+
     func testNoSwitchBeforeTheSessionIsConnected() async {
         let session = session(preferred: nil)
         await session.updateRemoteDisplayRegions(displays)

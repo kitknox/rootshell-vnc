@@ -209,6 +209,113 @@ final class LiveDisplaySelectionTests: XCTestCase {
         }
     }
 
+    /// Standard one-display session: show each display of the Mac in turn,
+    /// then make a second choice before the first is answered.
+    @MainActor
+    func testStandardSwitchesBetweenDisplays() async throws {
+        let environment = ProcessInfo.processInfo.environment
+        guard environment["VNC_TEST_DISPLAY_SWITCH"] == "1" else {
+            throw XCTSkip("Set VNC_TEST_DISPLAY_SWITCH=1 to run the live display switch probe")
+        }
+        guard let host = environment["VNC_TEST_HOST"], !host.isEmpty,
+              let password = environment["VNC_TEST_PASSWORD"], !password.isEmpty else {
+            throw XCTSkip("Set VNC_TEST_HOST and VNC_TEST_PASSWORD")
+        }
+        let relaysLogs = environment["VNC_TEST_LOGS"] == "1"
+        if relaysLogs {
+            VNCLogRelay.install(minimumLevel: .info) { level, category, message in
+                print("[\(level.name)] [\(category)] \(message)")
+            }
+        }
+        defer {
+            if relaysLogs {
+                VNCLogRelay.install(sink: nil)
+            }
+        }
+        let credentials = VNCCredentials(
+            host: host,
+            port: UInt16(environment["VNC_TEST_PORT"] ?? "5900") ?? 5900,
+            password: password,
+            username: environment["VNC_TEST_USERNAME"])
+        var configuration = VNCConfiguration(
+            videoQualityMode: .standard,
+            displaySizingMode: .remoteDisplay,
+            displayCount: 1,
+            enableRemoteAudio: false,
+            reconnectionPolicy: VNCReconnectionPolicy(
+                isEnabled: false,
+                maximumAttempts: 0))
+        configuration.preferredDisplayID = environment["VNC_TEST_PREFERRED_DISPLAY"]
+            .flatMap { UInt32($0) }
+        let session = VNCSession(configuration: configuration)
+        try await session.connect(credentials: credentials)
+        defer { session.disconnect() }
+        let timeout = TimeInterval(environment["VNC_TEST_STANDARD_TIMEOUT"] ?? "20") ?? 20
+
+        func shows(_ display: VNCRemoteDisplay) -> Bool {
+            session.selectedRemoteDisplayID == display.id
+                && session.framebufferWidth == Int(display.frame.width)
+                && session.framebufferHeight == Int(display.frame.height)
+                && session.presentedFramebufferSize == display.frame.size
+                && session.currentImage.map(Self.containsNonBlackPixel) == true
+        }
+        func report(_ label: String) {
+            print(
+                "DISPLAY SWITCH \(label) selected=\(String(describing: session.selectedRemoteDisplayID)) "
+                    + "framebuffer=\(session.framebufferWidth)x\(session.framebufferHeight) "
+                    + "presented=\(session.presentedFramebufferSize) "
+                    + "regions=\(session.remoteDisplayRegions)")
+        }
+        func waitUntilShown(_ display: VNCRemoteDisplay) async throws -> TimeInterval? {
+            let started = Date()
+            while Date().timeIntervalSince(started) < timeout {
+                if shows(display) { return Date().timeIntervalSince(started) }
+                try await Task.sleep(for: .milliseconds(50))
+            }
+            return nil
+        }
+
+        let started = Date()
+        while Date().timeIntervalSince(started) < timeout {
+            if !session.remoteDisplays.isEmpty,
+               session.currentImage.map(Self.containsNonBlackPixel) == true { break }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        let displays = session.remoteDisplays
+        print("DISPLAY SWITCH displays=\(displays.map { "\($0.id)@\($0.frame)" })")
+        report("connected")
+        let first = try XCTUnwrap(displays.first, "The Mac announced no displays")
+        let preferred = displays.first { $0.id == configuration.preferredDisplayID }
+        let initial = preferred ?? first
+        let initialElapsed = try await waitUntilShown(initial)
+        XCTAssertNotNil(initialElapsed, "Connect did not show display \(initial.id)")
+
+        guard displays.count > 1 else {
+            XCTAssertFalse(session.canSelectRemoteDisplay)
+            print("DISPLAY SWITCH only one display: nothing to switch")
+            return
+        }
+
+        // Every other display, then back.
+        for target in displays.filter({ $0.id != initial.id }) + [initial] {
+            XCTAssertTrue(session.selectRemoteDisplay(id: target.id))
+            let elapsed = try await waitUntilShown(target)
+            report("to \(target.id) after \(elapsed.map { String(format: "%.2fs", $0) } ?? "timeout")")
+            XCTAssertNotNil(elapsed, "Did not show display \(target.id)")
+        }
+
+        // A second choice before the first is answered ends on the second.
+        let other = try XCTUnwrap(displays.first { $0.id != initial.id })
+        XCTAssertTrue(session.selectRemoteDisplay(id: other.id))
+        XCTAssertTrue(session.selectRemoteDisplay(id: initial.id))
+        let elapsed = try await waitUntilShown(initial)
+        report("double switch back to \(initial.id) after \(elapsed.map { String(format: "%.2fs", $0) } ?? "timeout")")
+        XCTAssertNotNil(elapsed, "A quick second choice did not end on display \(initial.id)")
+        try await Task.sleep(for: .seconds(2))
+        XCTAssertTrue(shows(initial), "The session left display \(initial.id) after settling")
+        report("settled")
+    }
+
     /// Standard (TCP) Match Client: the Mac must render a virtual display at
     /// the viewport size and follow a later window resize.
     @MainActor
