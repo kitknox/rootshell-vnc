@@ -695,11 +695,6 @@ public struct RemoteDesktopView: View {
             extras: hudMenuExtras,
             disconnect: { session.requestUserDisconnect() },
             sessionActions: {
-                #if os(iOS) && !targetEnvironment(macCatalyst)
-                if session.connectionState.isConnected {
-                    modifierHoldMenu
-                }
-                #endif
                 clipboardMenu
                 if session.fileTransfers.canUpload || session.fileTransfers.canDownload
                     || !session.fileTransfers.transfers.isEmpty {
@@ -714,6 +709,11 @@ public struct RemoteDesktopView: View {
                     }
                 }
                 passwordButton
+                #if os(iOS) && !targetEnvironment(macCatalyst)
+                if session.connectionState.isConnected {
+                    modifierHoldMenu
+                }
+                #endif
             },
             sessionDisplay: { curtainToggle })
         #if os(iOS) && !targetEnvironment(macCatalyst)
@@ -745,12 +745,12 @@ public struct RemoteDesktopView: View {
             modifierHoldToggle(.option, title: String(localized: "Option", bundle: .module))
             modifierHoldToggle(.command, title: String(localized: "Command", bundle: .module))
             if hasHeldRemoteModifier {
-                Button(String(localized: "Release All Modifiers", bundle: .module)) {
+                Button(String(localized: "Unlock All Modifier Keys", bundle: .module)) {
                     session.releaseHeldRemoteModifiers()
                 }
             }
         } label: {
-            Label(String(localized: "Hold Modifiers", bundle: .module), systemImage: "keyboard")
+            Label(String(localized: "Remote Modifier Keys", bundle: .module), systemImage: "keyboard")
         }
     }
 
