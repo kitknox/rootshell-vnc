@@ -1228,6 +1228,61 @@ final class TransportSessionScriptedTests: XCTestCase {
         await session.disconnect()
     }
 
+    func testMagnificationUsesAppleGestureEnvelopeAndRespectsServerCapability() async throws {
+        let servers: [(version: ProtocolVersion, commands: [UInt8]?, shouldSend: Bool)] = [
+            (.apple, [0x17], true),
+            (.apple, nil, true),
+            (.apple, [], false),
+            (.v3_8, nil, false),
+        ]
+        for (version, commands, shouldSend) in servers {
+            let connection = ScriptedRFBConnection()
+            var script = version.wireBytes()
+            script.append(contentsOf: [1, SecurityType.none.rawValue])
+            script.append(contentsOf: [0, 0, 0, 0])
+            if let commands {
+                script.append(Self.appleServerInitMessage(
+                    width: 1024, height: 768, name: "Mac", flags: 0x52, serverCommands: commands))
+            } else {
+                script.append(Self.serverInitMessage(width: 1024, height: 768, name: "Desktop"))
+            }
+            await connection.enqueueServerBytes(script)
+
+            let session = TransportSession(
+                host: "remote.test", port: 5900, password: "",
+                preferredEncodings: [.raw], connection: connection)
+            try await session.connect()
+            let beforePinch = await connection.sentBytes().count
+            let phases: [AppleMagnifyEvent.Phase] = [.began, .changed, .cancelled]
+            for phase in phases {
+                try await session.sendMagnifyEvent(AppleMagnifyEvent(
+                    magnification: phase == .changed ? 0.25 : 0,
+                    x: 0x1234, y: 0x4321, phase: phase))
+            }
+
+            let bytes = await connection.sentBytes().dropFirst(beforePinch)
+            if shouldSend {
+                let marker = Data([
+                    0x17, 0x00, 0x00, 0x0c, 0x00, 0x01, 0x00, 0x01,
+                    0x00, 0x00, 0x00, 0x06, 0x12, 0x34, 0x43, 0x21,
+                ])
+                var expected = marker
+                for phase in phases {
+                    expected.append(ClientMessage.appleMagnifyEvent(AppleMagnifyEvent(
+                        magnification: phase == .changed ? 0.25 : 0,
+                        x: 0x1234, y: 0x4321, phase: phase)).serialize())
+                }
+                var endMarker = marker
+                endMarker[7] = 0x02
+                expected.append(endMarker)
+                XCTAssertEqual(bytes, expected)
+            } else {
+                XCTAssertTrue(bytes.isEmpty)
+            }
+            await session.disconnect()
+        }
+    }
+
     /// Standard sessions identify as an Apple viewer and send viewer info, or
     /// the server neither accepts their text nor sends pasteboard notices.
     func testAppleStandardSendsViewerInfoAndPackedClipboard() async throws {

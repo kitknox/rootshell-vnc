@@ -282,6 +282,21 @@ public enum MessageWriter: Sendable {
         return data
     }
 
+    /// Serialize a native magnification sample using the Apple version-2 layout.
+    public static func writeAppleMagnifyEvent(_ event: AppleMagnifyEvent) -> Data {
+        var data = Data(count: 4 + Int(AppleMagnifyEvent.payloadByteCount))
+        data[0] = AppleMagnifyEvent.messageType
+        writeUInt16(AppleMagnifyEvent.payloadByteCount, into: &data, at: 2)
+        writeUInt16(AppleMagnifyEvent.inputEventVersion, into: &data, at: 4)
+        writeUInt16(AppleMagnifyEvent.magnifySubtype, into: &data, at: 6)
+        writeUInt64(event.magnification.bitPattern, into: &data, at: 8)
+        writeUInt16(event.x, into: &data, at: 16)
+        writeUInt16(event.y, into: &data, at: 18)
+        writeUInt64(event.phase.rawValue, into: &data, at: 20)
+        writeUInt64(AppleMagnifyEvent.gestureMask, into: &data, at: 28)
+        return data
+    }
+
     /// Serialize Apple's client media-stream configuration request.
     ///
     /// Send this `0x21` message after ServerInit and before accepting the
@@ -357,6 +372,11 @@ public enum MessageWriter: Sendable {
         data[offset + 1] = UInt8((value >> 16) & 0xFF)
         data[offset + 2] = UInt8((value >> 8)  & 0xFF)
         data[offset + 3] = UInt8(value & 0xFF)
+    }
+
+    private static func writeUInt64(_ value: UInt64, into data: inout Data, at offset: Int) {
+        writeUInt32(UInt32(value >> 32), into: &data, at: offset)
+        writeUInt32(UInt32(truncatingIfNeeded: value), into: &data, at: offset + 4)
     }
 
     private static func writeInt16(_ value: Int16, into data: inout Data, at offset: Int) {

@@ -1039,6 +1039,18 @@ final class MessageWriterTests: XCTestCase {
         XCTAssertEqual(AppleScrollEvent.MomentumPhase.ended.rawValue, 3)
     }
 
+    func testWriteAppleMagnifyEventMatchesVersionTwoWireLayout() {
+        let event = AppleMagnifyEvent(
+            magnification: -0.25, x: 0x1234, y: 0x5678, phase: .changed)
+        XCTAssertEqual(ClientMessage.appleMagnifyEvent(event).serialize(), Data([
+            0x17, 0x00, 0x00, 0x20, 0x00, 0x02, 0x00, 0x03,
+            0xbf, 0xd0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x12, 0x34, 0x56, 0x78,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04,
+        ]))
+    }
+
     func testWriteAppleGestureEnvelopeMatchesScreenSharing() {
         let begin = AppleGestureEvent(
             kind: .began,

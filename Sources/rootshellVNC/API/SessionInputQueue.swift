@@ -16,6 +16,7 @@ enum SessionInputEvent: Sendable, Equatable {
     case pointer(buttonMask: UInt8, x: UInt16, y: UInt16)
     case scroll(AppleScrollEvent)
     case gesture(AppleGestureEvent)
+    case magnify(AppleMagnifyEvent)
     case clipboard(ClipboardContent)
     /// A prebuilt file-transfer message kept in order with pointer input.
     case fileTransfer(Data)
@@ -63,8 +64,19 @@ struct SessionInputQueue: Sendable {
                 pending.append(event)
             }
 
+        case let (.magnify(last), .magnify(next))
+            where last.phase == .changed && next.phase == .changed
+                && last.x == next.x && last.y == next.y:
+            let delta = (1 + last.magnification) * (1 + next.magnification) - 1
+            if delta.isFinite, delta > -1 {
+                pending[pending.count - 1] = .magnify(AppleMagnifyEvent(
+                    magnification: delta, x: next.x, y: next.y, phase: .changed))
+            } else {
+                pending.append(event)
+            }
+
         default:
-            // Key transitions, button transitions, scroll lifecycle boundaries,
+            // Key transitions, button transitions, gesture lifecycle boundaries,
             // and clipboard and curtain messages are ordering barriers and are
             // never merged.
             pending.append(event)

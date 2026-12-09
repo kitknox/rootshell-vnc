@@ -1348,6 +1348,31 @@ public actor TransportSession {
             ClientMessage.appleGestureEvent(event).serialize())
     }
 
+    /// Sends magnification and its lifecycle envelope in input order.
+    public func sendMagnifyEvent(_ event: AppleMagnifyEvent) async throws {
+        guard AppleMagnifyEvent.isSupported(
+            serverVersion: stateMachine.negotiatedVersion,
+            capabilities: appleServerCapabilities
+        ) else { return }
+        try await sendClientPayload(Self.magnifyPayload(event))
+    }
+
+    static func magnifyPayload(_ event: AppleMagnifyEvent) -> Data {
+        let sample = ClientMessage.appleMagnifyEvent(event).serialize()
+        switch event.phase {
+        case .began:
+            return ClientMessage.appleGestureEvent(AppleGestureEvent(
+                kind: .began, sourceSubtype: .scroll, x: event.x, y: event.y
+            )).serialize() + sample
+        case .changed:
+            return sample
+        case .ended, .cancelled:
+            return sample + ClientMessage.appleGestureEvent(AppleGestureEvent(
+                kind: .ended, sourceSubtype: .scroll, x: event.x, y: event.y
+            )).serialize()
+        }
+    }
+
     private var supportsApplePreciseInput: Bool {
         Self.shouldUseApplePreciseInput(
             serverVersion: stateMachine.negotiatedVersion,

@@ -1,7 +1,6 @@
 import Foundation
 
-/// Gesture envelope defined around precise
-/// scroll-wheel records.
+/// Gesture envelope for Apple's native scrolling and magnification records.
 ///
 /// `RFBPostGestureEventStart` and `RFBPostGestureEventEnd` serialize these as
 /// type-23 input events with subtypes 1 and 2. The source subtype is the public
@@ -19,6 +18,8 @@ public struct AppleGestureEvent: Sendable, Equatable {
 
     public enum SourceSubtype: UInt32, Sendable {
         case touch = 3
+        /// The native magnify stream uses the scroll-series envelope.
+        case scroll = 6
     }
 
     public let kind: Kind

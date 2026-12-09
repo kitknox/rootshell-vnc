@@ -1700,7 +1700,7 @@ public final class VNCSession {
                 enqueueInput(event)
             case .pointer(let buttonMask, let x, let y):
                 sendPointerEvent(buttonMask: buttonMask, x: x, y: y)
-            case .scroll, .gesture, .clipboard, .fileTransfer, .clipboardRequest, .appleClipboardRequest,
+            case .scroll, .gesture, .magnify, .clipboard, .fileTransfer, .clipboardRequest, .appleClipboardRequest,
                  .sharedClipboard, .curtain:
                 assertionFailure("Unexpected event in login password sequence")
             }
@@ -1869,6 +1869,22 @@ public final class VNCSession {
         }
 
         enqueueInput(.gesture(event))
+    }
+
+    var supportsRemoteMagnification: Bool {
+        connectionState.isConnected && AppleMagnifyEvent.isSupported(
+            serverVersion: diagnostics.clientVersion, capabilities: serverCapabilities)
+    }
+
+    func sendMagnifyEvent(_ event: AppleMagnifyEvent) {
+        guard supportsRemoteMagnification, event.magnification.isFinite else { return }
+        if isTraceEnabled {
+            diagnostics.protocolTrace.recordSent(
+                type: "MagnifyEvent",
+                data: ClientMessage.appleMagnifyEvent(event).serialize(),
+                details: "phase=\(event.phase.rawValue) pos=(\(event.x),\(event.y))")
+        }
+        enqueueInput(.magnify(event))
     }
 
     /// Send clipboard text to the VNC server.
@@ -3959,6 +3975,8 @@ public final class VNCSession {
                     try? await transport.sendScrollEvent(event)
                 case .gesture(let event):
                     try? await transport.sendGestureEvent(event)
+                case .magnify(let event):
+                    try? await transport.sendMagnifyEvent(event)
                 case .clipboard(let content):
                     do {
                         try await transport.sendClipboard(content)
@@ -4174,7 +4192,7 @@ public final class VNCSession {
             return .key(downFlag: downFlag, key: keysym)
         case .pointer(let buttonMask, let x, let y):
             return .pointer(buttonMask: buttonMask, x: x, y: y)
-        case .pause, .scroll, .gesture, .clipboard, .fileTransfer, .clipboardRequest, .appleClipboardRequest,
+        case .pause, .scroll, .gesture, .magnify, .clipboard, .fileTransfer, .clipboardRequest, .appleClipboardRequest,
              .sharedClipboard, .curtain:
             return nil
         }

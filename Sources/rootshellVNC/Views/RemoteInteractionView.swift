@@ -23,6 +23,8 @@ struct RemoteInteractionView: UIViewRepresentable {
     let touchGestures: RemoteTouchGestureConfiguration
     @Binding var keyboardActive: Bool
     @Binding var hardwareKeyboardAttached: Bool
+    var sendsPinchToRemoteApp = false
+    var sendMagnifyEvent: ((AppleMagnifyEvent) -> Void)? = nil
 
     let framebufferSize: CGSize
     let touchHandler: TouchInputHandler
@@ -78,6 +80,8 @@ struct RemoteInteractionView: UIViewRepresentable {
 
     func updateUIView(_ uiView: RemoteInputUIView, context: Context) {
         context.coordinator.parent = self
+        uiView.sendsPinchToRemoteApp = sendsPinchToRemoteApp
+        uiView.sendMagnifyEvent = sendMagnifyEvent
         if uiView.fileTransfers !== fileTransfers {
             uiView.fileTransfers = fileTransfers
         }
@@ -243,6 +247,10 @@ final class RemoteInputUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate,
     private var pinchBaseScale: CGFloat = RemoteViewportState.minimumScale
     /// A touchless (trackpad transform) pinch is in progress.
     private var trackpadPinchActive = false
+    var sendsPinchToRemoteApp = false
+    var sendMagnifyEvent: ((AppleMagnifyEvent) -> Void)?
+    private var pinchGoesToRemoteApp = false
+    private var remoteMagnification: RemoteMagnificationGesture?
     private var releaseVelocityEstimator = ScrollReleaseVelocityEstimator()
     private var previousScrollTimestamp: CFTimeInterval = 0
     private var syntheticMomentumVelocity = CGPoint.zero
@@ -1021,6 +1029,7 @@ final class RemoteInputUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate,
 
     override func willMove(toWindow newWindow: UIWindow?) {
         if newWindow == nil {
+            finishRemoteMagnification(.cancelled)
             keyboardCapture.setRemoteInputIsFirstResponder(false)
             releasePointerDrag()
             releaseTouchHoldDrag()
@@ -2518,6 +2527,7 @@ final class RemoteInputUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate,
 
     @objc private func applicationWillResignActive() {
         releaseAllPressedKeys(reason: "app resigned active")
+        finishRemoteMagnification(.cancelled)
         releasePointerDrag()
         releaseTouchHoldDrag()
         releasePhysicalButtonPress()
@@ -2533,11 +2543,13 @@ final class RemoteInputUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate,
     @objc private func sceneDidDeactivate(_ notification: Notification) {
         guard let scene = notification.object as? UIScene, scene === window?.windowScene else { return }
         releaseAllPressedKeys(reason: "scene inactive or in background")
+        finishRemoteMagnification(.cancelled)
     }
 
     @objc private func windowDidResignKey(_ notification: Notification) {
         guard notification.object as AnyObject? === window else { return }
         releaseAllPressedKeys(reason: "window lost key status")
+        finishRemoteMagnification(.cancelled)
         releasePointerDrag()
         releaseTouchHoldDrag()
         releasePhysicalButtonPress()
@@ -3323,6 +3335,15 @@ final class RemoteInputUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate,
     /// `recognizer.scale` does not stick and compounds the zoom; follow the
     /// cumulative scale instead.
     @objc private func handlePinch(_ recognizer: UIPinchGestureRecognizer) {
+        if recognizer.state == .began {
+            pinchGoesToRemoteApp = sendsPinchToRemoteApp
+        }
+
+        if pinchGoesToRemoteApp {
+            handleRemotePinch(recognizer)
+            return
+        }
+
         switch recognizer.state {
         case .began:
             pinchBaseScale = viewport.scale
@@ -3353,6 +3374,47 @@ final class RemoteInputUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate,
             pinchBaseScale = viewport.scale / gestureScale
         }
         onViewportChange?(viewport)
+    }
+
+    private func handleRemotePinch(_ recognizer: UIPinchGestureRecognizer) {
+        switch recognizer.state {
+        case .began:
+            guard let point = framebufferPoint(for: recognizer.location(in: self)) else { return }
+            cancelScrollInteraction()
+            stopEdgeScrolling()
+            trackpadPinchActive = recognizer.numberOfTouches == 0
+
+            // AppKit routes the gesture to the view under the remote pointer.
+            // Move there before the gesture begins, and use that same anchor
+            // for every subsequent phase.
+            lastPointerPoint = point
+            placeTrackpadCursor(at: point)
+            touchHandler.handleMove(x: point.x, y: point.y)
+            let gesture = RemoteMagnificationGesture(x: point.x, y: point.y)
+            remoteMagnification = gesture
+            sendMagnifyEvent?(gesture.boundary(.began))
+            updateRemoteMagnification(scale: recognizer.scale)
+        case .changed:
+            updateRemoteMagnification(scale: recognizer.scale)
+        case .ended:
+            finishRemoteMagnification(.ended)
+        case .cancelled, .failed:
+            finishRemoteMagnification(.cancelled)
+        default:
+            break
+        }
+    }
+
+    private func updateRemoteMagnification(scale: CGFloat) {
+        guard let event = remoteMagnification?.update(to: Double(scale)) else { return }
+        sendMagnifyEvent?(event)
+    }
+
+    private func finishRemoteMagnification(_ phase: AppleMagnifyEvent.Phase) {
+        guard let gesture = remoteMagnification else { return }
+        remoteMagnification = nil
+        trackpadPinchActive = false
+        sendMagnifyEvent?(gesture.boundary(phase))
     }
 
     @objc private func handleViewportPan(_ recognizer: UIPanGestureRecognizer) {
@@ -3802,6 +3864,18 @@ final class RemoteInputUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate,
         return TrackpadPointerWire.wirePoint(
             framebufferPoint: trackpadModel.integerPosition,
             origin: framebufferOrigin)
+    }
+
+    private func placeTrackpadCursor(at point: (x: UInt16, y: UInt16)) {
+        lastKnownFramebufferPoint = point
+        guard var model = trackpadModel else { return }
+        model.place(at: CGPoint(
+            x: CGFloat(point.x) - framebufferOrigin.x,
+            y: CGFloat(point.y) - framebufferOrigin.y))
+        trackpadModel = model
+        #if !targetEnvironment(macCatalyst)
+        refreshTrackpadCursorImage()
+        #endif
     }
 
     private func trackpadCursorViewPoint() -> CGPoint? {
@@ -4598,6 +4672,11 @@ final class RemoteInputUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate,
            momentumCatchPending {
             return false
         }
+        if gestureRecognizer === pinchRecognizer,
+           sendsPinchToRemoteApp,
+           pointerDragActive || touchHoldDragActive || physicalButtonPress != nil {
+            return false
+        }
         // A third finger belongs to the middle-button and swipe gestures.
         if gestureRecognizer === pinchRecognizer
             || gestureRecognizer === viewportPanRecognizer
@@ -4644,10 +4723,10 @@ final class RemoteInputUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate,
         let pair = Set([ObjectIdentifier(gestureRecognizer), ObjectIdentifier(otherGestureRecognizer)])
         // Scroll only ever receives UIEvent.scroll, so pairing it with pinch
         // affects trackpad pinches alone.
-        return pair == Set([
+        return (!sendsPinchToRemoteApp && pair == Set([
             ObjectIdentifier(pinchRecognizer),
             ObjectIdentifier(viewportPanRecognizer),
-        ]) || pair == Set([
+        ])) || pair == Set([
             ObjectIdentifier(pinchRecognizer),
             ObjectIdentifier(scrollRecognizer),
         ])
@@ -5138,16 +5217,7 @@ extension RemoteInputUIView: UIDropInteractionDelegate {
         fileTransfers?.dropUpload(
             itemProviders: session.items.map(\.itemProvider), x: point.x, y: point.y)
         // The Mac's pointer is now at the drop; keep the trackpad cursor with it.
-        lastKnownFramebufferPoint = point
-        if var model = trackpadModel {
-            model.place(at: CGPoint(
-                x: CGFloat(point.x) - framebufferOrigin.x,
-                y: CGFloat(point.y) - framebufferOrigin.y))
-            trackpadModel = model
-            #if !targetEnvironment(macCatalyst)
-            refreshTrackpadCursorImage()
-            #endif
-        }
+        placeTrackpadCursor(at: point)
     }
 
     func dropInteraction(_ interaction: UIDropInteraction, sessionDidEnd session: UIDropSession) {
