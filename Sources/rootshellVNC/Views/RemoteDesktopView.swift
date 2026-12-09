@@ -75,6 +75,7 @@ public struct RemoteDesktopView: View {
     @State private var hardwareKeyboardAttached = false
     @State private var showsFileTransfers = false
     @State private var hudFrame = HUDFrameModel()
+    @State private var trackpadDragLock = TrackpadDragLock()
     #endif
     #if targetEnvironment(macCatalyst)
     /// A Mac window has no docked software keyboard, so the laid-out size is
@@ -436,6 +437,8 @@ public struct RemoteDesktopView: View {
             guard hidden else { return }
             hudReserve = 0
             hudFrame.frame = .zero
+            // The HUD holds the only control that releases the drag lock.
+            trackpadDragLock.inputView?.releaseTrackpadDragLock()
         }
         .background {
             DockedKeyboardInsetReader(
@@ -513,7 +516,8 @@ public struct RemoteDesktopView: View {
             // images so the responsive local pointer can adopt their shape.
             remoteCursor: session.remoteCursor,
             remoteCursorPresence: session.remoteCursorPresence,
-            fileTransfers: session.fileTransfers)
+            fileTransfers: session.fileTransfers,
+            trackpadDragLock: trackpadDragLock)
             .frame(width: viewSize.width, height: viewSize.height)
             .contentShape(Rectangle())
         #else
@@ -682,7 +686,35 @@ public struct RemoteDesktopView: View {
             toggleFullScreen: toggleFullScreen,
             extras: hudMenuExtras,
             disconnect: { session.requestUserDisconnect() },
+            holdsLeftButton: trackpadDragLock.isHeld,
             sessionActions: {
+                #if os(iOS) && !targetEnvironment(macCatalyst)
+                if pointerMode == .trackpad, session.connectionState.isConnected {
+                    Button {
+                        trackpadDragLock.inputView?.toggleTrackpadDragLock()
+                        if trackpadDragLock.isHeld {
+                            // The login password's focus click must find this
+                            // view's button up, whichever view shares the session.
+                            session.registerViewHeldPointerButton(trackpadDragLock) {
+                                [weak trackpadDragLock] in
+                                trackpadDragLock?.inputView?.releaseTrackpadDragLock(
+                                    handingOff: true)
+                            }
+                            trackpadDragLock.onRelease = {
+                                [weak session, weak trackpadDragLock] in
+                                guard let trackpadDragLock else { return }
+                                session?.unregisterViewHeldPointerButton(trackpadDragLock)
+                            }
+                        }
+                    } label: {
+                        Label(
+                            trackpadDragLock.isHeld
+                                ? String(localized: "Release Left Button", bundle: .module)
+                                : String(localized: "Hold Left Button", bundle: .module),
+                            systemImage: trackpadDragLock.isHeld ? "lock.open" : "lock")
+                    }
+                }
+                #endif
                 clipboardMenu
                 if session.fileTransfers.canUpload || session.fileTransfers.canDownload
                     || !session.fileTransfers.transfers.isEmpty {

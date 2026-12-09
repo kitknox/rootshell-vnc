@@ -84,6 +84,19 @@ public struct TouchInputHandler {
         return copy
     }
 
+    func applying(_ dragLock: TrackpadDragLock) -> TouchInputHandler {
+        var copy = self
+        copy.sendPointerEvent = { [sendPointerEvent] mask, x, y in
+            sendPointerEvent(dragLock.pointerMask(mask, x: x, y: y), x, y)
+        }
+        return copy
+    }
+
+    func release(_ dragLock: TrackpadDragLock) {
+        guard let event = dragLock.release() else { return }
+        sendPointerEvent(event.mask, event.x, event.y)
+    }
+
     // MARK: - Gesture Handlers
 
     /// Handle a single tap at the given framebuffer coordinates.
@@ -275,6 +288,41 @@ public struct TouchInputHandler {
     public func handleDoubleTap(x: UInt16, y: UInt16) {
         handleTap(x: x, y: y)
         handleTap(x: x, y: y)
+    }
+}
+
+/// A left-button hold independent of any one touch gesture. RFB pointer
+/// messages carry the entire button mask, including for hover and wheel pulses.
+@MainActor
+@Observable
+final class TrackpadDragLock {
+    private(set) var isHeld = false
+    @ObservationIgnored private var lastEvent: (mask: UInt8, x: UInt16, y: UInt16)?
+    #if canImport(UIKit)
+    @ObservationIgnored weak var inputView: RemoteInputUIView?
+    #endif
+    /// Runs once when the held button next comes up, by any path.
+    @ObservationIgnored var onRelease: (() -> Void)?
+
+    func engage() {
+        isHeld = true
+    }
+
+    func pointerMask(_ mask: UInt8, x: UInt16, y: UInt16) -> UInt8 {
+        guard isHeld else { return mask }
+        lastEvent = (mask, x, y)
+        return mask | TouchInputHandler.leftButton
+    }
+
+    func release() -> (mask: UInt8, x: UInt16, y: UInt16)? {
+        guard isHeld else { return nil }
+        isHeld = false
+        let event = lastEvent
+        lastEvent = nil
+        let onRelease = self.onRelease
+        self.onRelease = nil
+        onRelease?()
+        return event
     }
 }
 

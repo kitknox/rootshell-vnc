@@ -101,11 +101,12 @@ extension EnvironmentValues {
 
 /// The menu button's glyph, sized by the host's button style inside a bar.
 struct HUDMenuButtonLabel: View {
+    var systemImage = "line.3.horizontal"
     @Environment(\.vncHUDButtonStyle) private var barStyle
 
     var body: some View {
         let style = barStyle ?? .standard
-        Image(systemName: "line.3.horizontal")
+        Image(systemName: systemImage)
             .font(barStyle == nil
                 ? .body.weight(.bold)
                 : .system(size: style.symbolPointSize, weight: .medium))

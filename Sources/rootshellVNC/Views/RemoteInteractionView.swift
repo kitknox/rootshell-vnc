@@ -42,6 +42,7 @@ struct RemoteInteractionView: UIViewRepresentable {
     let remoteCursorPresence: RemoteCursorPresence
     /// Accepts file drops as uploads when set.
     var fileTransfers: VNCFileTransferController? = nil
+    var trackpadDragLock: TrackpadDragLock? = nil
 
     func makeCoordinator() -> Coordinator {
         Coordinator(parent: self)
@@ -55,7 +56,8 @@ struct RemoteInteractionView: UIViewRepresentable {
             requestPasswordSend: requestPasswordSend,
             requestDictation: requestDictation,
             toggleFullScreen: toggleFullScreen,
-            disconnect: disconnect)
+            disconnect: disconnect,
+            trackpadDragLock: trackpadDragLock)
         view.onViewportChange = { [weak coordinator = context.coordinator] state in
             coordinator?.parent.viewport = state
         }
@@ -135,6 +137,8 @@ final class RemoteInputUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate,
     private var lastUploadDropPoint: (x: UInt16, y: UInt16)?
 
     private let touchHandler: TouchInputHandler
+    private let trackpadDragLock: TrackpadDragLock?
+    private var dragLockModifierOwner: UInt64?
     private let keyboardHandler: KeyboardInputHandler
     private let keyboardCapture: VNCKeyboardCapture
 
@@ -811,10 +815,14 @@ final class RemoteInputUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate,
         requestPasswordSend: @escaping () -> Void,
         requestDictation: @escaping () -> Void,
         toggleFullScreen: (() -> Void)?,
-        disconnect: @escaping () -> Void
+        disconnect: @escaping () -> Void,
+        trackpadDragLock: TrackpadDragLock? = nil
     ) {
         let remoteInput = RemoteInputObserver()
-        self.touchHandler = touchHandler.notifyingButtonDown { remoteInput.onInput?() }
+        let observedTouchHandler = touchHandler.notifyingButtonDown { remoteInput.onInput?() }
+        self.trackpadDragLock = trackpadDragLock
+        self.touchHandler = trackpadDragLock.map { observedTouchHandler.applying($0) }
+            ?? observedTouchHandler
         self.keyboardHandler = keyboardHandler.notifyingKeyDown { [weak keyboardCapture] in
             keyboardCapture?.noteKeyboardInput()
             remoteInput.onInput?()
@@ -1025,6 +1033,10 @@ final class RemoteInputUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate,
             releasePointerDrag()
             releaseTouchHoldDrag()
             releasePhysicalButtonPress()
+            if let trackpadDragLock, trackpadDragLock.inputView === self {
+                releaseTrackpadDragLock()
+                trackpadDragLock.inputView = nil
+            }
             releaseAllPressedKeys(reason: "view left its window")
             releasePointerModifiersNow()
             cancelScrollInteraction()
@@ -1035,6 +1047,9 @@ final class RemoteInputUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate,
             remoteCursorHoverLocation = nil
             remoteCursorImageView.isHidden = true
             #endif
+        } else if let trackpadDragLock, trackpadDragLock.inputView !== self {
+            trackpadDragLock.inputView?.releaseTrackpadDragLock()
+            trackpadDragLock.inputView = self
         }
         super.willMove(toWindow: newWindow)
     }
@@ -1207,6 +1222,7 @@ final class RemoteInputUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate,
         // after that finger changed meaning.
         releasePointerDrag()
         releaseTouchHoldDrag()
+        releaseTrackpadDragLock()
         stopEdgeScrolling()
         cancelScrollInteraction()
         trackpadVelocity.reset()
@@ -2429,6 +2445,14 @@ final class RemoteInputUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate,
         }
     }
 
+    /// Releases one owner's modifiers without the chord delay, for input that
+    /// follows at once and must not inherit them.
+    private func endPointerModifiersNow(_ owner: UInt64?) {
+        guard let owner else { return }
+        supplementalModifierState.end(.pointer(owner))
+            .forEach(sendSupplementalTransition)
+    }
+
     private func releasePointerModifiersNow() {
         supplementalModifierState.releasePointerOwners()
             .forEach(sendSupplementalTransition)
@@ -2517,6 +2541,7 @@ final class RemoteInputUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate,
     }
 
     @objc private func applicationWillResignActive() {
+        releaseTrackpadDragLock()
         releaseAllPressedKeys(reason: "app resigned active")
         releasePointerDrag()
         releaseTouchHoldDrag()
@@ -2532,11 +2557,13 @@ final class RemoteInputUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate,
     /// The scene goes inactive or to the background (Cmd+Tab, Mission Control, a closed window): no key-up will come.
     @objc private func sceneDidDeactivate(_ notification: Notification) {
         guard let scene = notification.object as? UIScene, scene === window?.windowScene else { return }
+        releaseTrackpadDragLock()
         releaseAllPressedKeys(reason: "scene inactive or in background")
     }
 
     @objc private func windowDidResignKey(_ notification: Notification) {
         guard notification.object as AnyObject? === window else { return }
+        releaseTrackpadDragLock()
         releaseAllPressedKeys(reason: "window lost key status")
         releasePointerDrag()
         releaseTouchHoldDrag()
@@ -3478,7 +3505,7 @@ final class RemoteInputUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate,
         _ recognizer: UITapGestureRecognizer,
         button: RemotePointerButton
     ) {
-        guard recognizer.state == .ended else { return }
+        guard trackpadDragLock?.isHeld != true, recognizer.state == .ended else { return }
         let usesTrackpad = pointerMode == .trackpad
         let location = usesTrackpad
             ? trackpadWirePoint()
@@ -3576,6 +3603,24 @@ final class RemoteInputUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate,
         mode: DirectTouchGestureRecognizer.Mode,
         recognizer: DirectTouchGestureRecognizer
     ) {
+        if trackpadDragLock?.isHeld == true {
+            switch recognizer.state {
+            case .began:
+                beginTrackpadStroke(from: mode == .drag ? recognizer.translation : .zero)
+                revealTrackpadCursorIfOffscreen()
+                fallthrough
+            case .changed:
+                if moveTrackpadCursor(to: recognizer.translation) {
+                    // The drag lock supplies the held bit on the wire.
+                    sendTrackpadPointer(buttonHeld: false)
+                }
+            case .ended, .cancelled:
+                trackpadVelocity.reset()
+            default:
+                break
+            }
+            return
+        }
         switch (mode, recognizer.state) {
         case (.scroll, .began):
             // The touch that caught a fling has already paid for it; from here
@@ -3615,7 +3660,8 @@ final class RemoteInputUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate,
     }
 
     @objc private func handleTrackpadTap(_ recognizer: UITapGestureRecognizer) {
-        guard recognizer.state == .ended,
+        guard trackpadDragLock?.isHeld != true,
+              recognizer.state == .ended,
               let point = trackpadWirePoint() else { return }
         if momentumCatchPending {
             // The touch that stopped a fling belongs to the scroll
@@ -3638,6 +3684,7 @@ final class RemoteInputUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate,
     /// differs: the samples are addressed to the virtual cursor rather than to
     /// the fingers doing the scrolling.
     @objc private func handleTrackpadScroll(_ recognizer: UIPanGestureRecognizer) {
+        guard trackpadDragLock?.isHeld != true else { return }
         stopEdgeScrolling()
         switch recognizer.state {
         case .began:
@@ -3894,6 +3941,48 @@ final class RemoteInputUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate,
         touchHandler.handleMove(x: point.x, y: point.y)
     }
 
+    func toggleTrackpadDragLock() {
+        guard let trackpadDragLock, trackpadDragLock.inputView === self else { return }
+        if trackpadDragLock.isHeld {
+            releaseTrackpadDragLock()
+            return
+        }
+        guard window != nil,
+              pointerMode == .trackpad,
+              !pointerDragActive,
+              !touchHoldDragActive,
+              !uploadDragActive,
+              physicalButtonPress == nil else { return }
+        // A pinch can leave the cursor off the visible desktop; press only
+        // what the user can see, as the long-press drag does.
+        revealTrackpadCursorIfOffscreen()
+        guard let point = trackpadWirePoint() else { return }
+        cancelScrollInteraction()
+        stopEdgeScrolling()
+        fireDragEngageFeedback()
+        lastPointerPoint = point
+        lastKnownFramebufferPoint = point
+        touchHandler.handleMove(x: point.x, y: point.y)
+        dragLockModifierOwner = beginPointerModifiers()
+        trackpadDragLock.engage()
+        touchHandler.handleMove(x: point.x, y: point.y)
+    }
+
+    /// Brings the locked button up. `handingOff` is for input that presses
+    /// buttons outside the touch handler at once (an upload drag, the login
+    /// password's focus click): the lock's modifiers come up before it rather
+    /// than after the chord delay, so that click is not modified.
+    func releaseTrackpadDragLock(handingOff: Bool = false) {
+        guard let trackpadDragLock, trackpadDragLock.inputView === self else { return }
+        touchHandler.release(trackpadDragLock)
+        if handingOff {
+            endPointerModifiersNow(dragLockModifierOwner)
+        } else {
+            endPointerModifiers(dragLockModifierOwner)
+        }
+        dragLockModifierOwner = nil
+    }
+
     /// Presses `button` for a touch hold. The pointer syncs first: trackpad
     /// mode sent no move at touch-down, and a multi-finger centroid is not
     /// where the first finger landed, so remote UIs would hit-test elsewhere.
@@ -3958,6 +4047,7 @@ final class RemoteInputUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate,
     @objc private func handleMultiFingerHold(
         _ recognizer: MultiFingerHoldGestureRecognizer
     ) {
+        guard trackpadDragLock?.isHeld != true else { return }
         let button: RemotePointerButton = recognizer.fingerCount == 2 ? .right : .middle
         let usesTrackpad = pointerMode == .trackpad
         switch recognizer.state {
@@ -5112,6 +5202,8 @@ extension RemoteInputUIView: UIDropInteractionDelegate {
             VNCFileTransferController.suggestedName(for: $0.itemProvider)
         }
         releasePointerDrag()
+        // The upload presses and releases the button itself.
+        releaseTrackpadDragLock(handingOff: true)
         uploadDragActive = fileTransfers.beginUploadDrag(names: names, x: point.x, y: point.y)
     }
 

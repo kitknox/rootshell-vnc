@@ -694,6 +694,30 @@ public final class VNCSession {
 
     // MARK: - Observable State
 
+    /// Bring up pointer buttons views hold outside any gesture (the trackpad
+    /// drag lock) before the session presses buttons of its own. Keyed by the
+    /// holder, which registers when it engages: several views can share one
+    /// session, and only the ones holding a button need releasing.
+    @ObservationIgnored
+    private var viewHeldPointerButtonReleasers: [ObjectIdentifier: () -> Void] = [:]
+
+    func registerViewHeldPointerButton(
+        _ holder: AnyObject,
+        release: @escaping () -> Void
+    ) {
+        viewHeldPointerButtonReleasers[ObjectIdentifier(holder)] = release
+    }
+
+    func unregisterViewHeldPointerButton(_ holder: AnyObject) {
+        viewHeldPointerButtonReleasers[ObjectIdentifier(holder)] = nil
+    }
+
+    private func releaseViewHeldPointerButtons() {
+        let releasers = viewHeldPointerButtonReleasers.values
+        viewHeldPointerButtonReleasers.removeAll()
+        releasers.forEach { $0() }
+    }
+
     /// The current state of the VNC connection.
     public var connectionState: VNCConnectionState = .idle {
         didSet {
@@ -1703,6 +1727,11 @@ public final class VNCSession {
                 + "pressReturn=\(pressingReturn) focusField=\(focusesField)")
         lastLoginPasswordDeliveryNanos = DispatchTime.now().uptimeNanoseconds
 
+        // The focus click releases the left button on the wire; a view that
+        // still showed it held would press again on its next move.
+        if focusesField {
+            releaseViewHeldPointerButtons()
+        }
         let focus = loginPasswordFocusPoint
         let focusEvents = focusesField
             ? Self.loginPasswordFocusInputEvents(x: focus.x, y: focus.y)
