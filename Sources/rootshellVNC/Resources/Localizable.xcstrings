@@ -13713,6 +13713,22 @@
         }
       }
     },
+    "Hold Modifiers" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "按住修饰键"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "按住修飾鍵"
+          }
+        }
+      }
+    },
     "Host" : {
       "localizations" : {
         "ar" : {
@@ -22039,6 +22055,22 @@
         }
       }
     },
+    "Release All Modifiers" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "松开所有修饰键"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "放開所有修飾鍵"
+          }
+        }
+      }
+    },
     "Release Keyboard Capture" : {
       "localizations" : {
         "ar" : {
@@ -23114,6 +23146,22 @@
           "stringUnit" : {
             "state" : "translated",
             "value" : "遠端顯示器尺寸"
+          }
+        }
+      }
+    },
+    "Remote Modifiers Held" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "远端修饰键已按住"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "遠端修飾鍵已按住"
           }
         }
       }

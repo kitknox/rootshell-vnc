@@ -1111,6 +1111,7 @@ public final class VNCSession {
     private var inputGeneration: UInt64 = 0
     @ObservationIgnored
     private var inputQueue = SessionInputQueue()
+    private let remoteModifierHold = RemoteModifierHold()
     @ObservationIgnored
     private var pendingClipboardUploads = 0
     private let diagnostics = ConnectionDiagnostics()
@@ -1783,12 +1784,42 @@ public final class VNCSession {
         return events
     }
 
+    func isHoldingRemoteModifier(_ modifier: VNCKeyboardModifiers) -> Bool {
+        guard let keysym = heldModifierKeysym(modifier) else { return false }
+        return remoteModifierHold.isHolding(keysym)
+    }
+
+    func setRemoteModifier(_ modifier: VNCKeyboardModifiers, held: Bool) {
+        guard connectionState.isConnected, transportSession != nil,
+              let keysym = heldModifierKeysym(modifier),
+              remoteModifierHold.setHeld(held, keysym: keysym) else { return }
+        sendRemoteKeyTransition(downFlag: held, key: keysym)
+    }
+
+    func releaseHeldRemoteModifiers() {
+        for keysym in remoteModifierHold.releaseAll() {
+            sendRemoteKeyTransition(downFlag: false, key: keysym)
+        }
+    }
+
+    private func heldModifierKeysym(_ modifier: VNCKeyboardModifiers) -> UInt32? {
+        let keysyms = KeyboardInputHandler.keysyms(
+            for: modifier, appleModifierConvention: serverUsesAppleModifierConvention)
+        return keysyms.count == 1 ? keysyms.first : nil
+    }
+
     /// Send a key press or release event to the VNC server.
     ///
     /// - Parameters:
     ///   - downFlag: `true` for key press, `false` for key release.
     ///   - key: The X11 keysym value for the key.
     public func sendKeyEvent(downFlag: Bool, key: UInt32) {
+        guard connectionState.isConnected, transportSession != nil,
+              remoteModifierHold.forwardOrdinaryTransition(down: downFlag, keysym: key) else { return }
+        sendRemoteKeyTransition(downFlag: downFlag, key: key)
+    }
+
+    private func sendRemoteKeyTransition(downFlag: Bool, key: UInt32) {
         guard connectionState.isConnected, transportSession != nil else { return }
 
         if isTraceEnabled {
@@ -4185,6 +4216,7 @@ public final class VNCSession {
         inputTask?.cancel()
         inputTask = nil
         inputQueue.removeAll()
+        remoteModifierHold.reset()
         pendingClipboardUploads = 0
     }
 
