@@ -23,19 +23,43 @@ struct RemoteDisplaySize: Sendable, Equatable {
     /// client aspect ratio. Backing density is discrete: Apple recognizes a
     /// virtual display as HiDPI only when every point is backed by exactly 2×2
     /// pixels.
-    static func matching(viewSize: CGSize) -> RemoteDisplaySize? {
+    ///
+    /// `pixelDensity` is how many pixels of the display that finally shows the
+    /// view each view point covers, when that is not the client's own screen
+    /// (the view mirrored to an external display). The remote then takes
+    /// exactly those pixels, backed 2× when the density is at least √2 and 1×
+    /// below, whichever keeps its points nearest the view's, and 1× too when
+    /// only 1× points reach the minimum workspace. Without one the
+    /// view's points are backed 2×, as on the client's screen.
+    static func matching(viewSize: CGSize, pixelDensity: CGFloat? = nil) -> RemoteDisplaySize? {
         guard viewSize.width.isFinite,
               viewSize.height.isFinite,
               viewSize.width >= 1,
               viewSize.height >= 1 else { return nil }
 
-        let uiScale = 2
+        var uiScale = 2
+        var basePointWidth = viewSize.width
+        var basePointHeight = viewSize.height
+        if let pixelDensity, pixelDensity.isFinite, pixelDensity > 0 {
+            uiScale = pixelDensity >= CGFloat(2).squareRoot() ? 2 : 1
+            // Where 2× points fall short of the minimum workspace but 1× ones
+            // do not, 1× matches the display instead of being expanded past it.
+            let pixelWidth = viewSize.width * pixelDensity
+            let pixelHeight = viewSize.height * pixelDensity
+            if uiScale == 2, pixelWidth / 2 < 1024 || pixelHeight / 2 < 600,
+               pixelWidth >= 1024, pixelHeight >= 600 {
+                uiScale = 1
+            }
+            let pointsPerViewPoint = pixelDensity / CGFloat(uiScale)
+            basePointWidth *= pointsPerViewPoint
+            basePointHeight *= pointsPerViewPoint
+        }
         let workspaceScale = max(
             1,
-            1024 / viewSize.width,
-            600 / viewSize.height)
-        var pointWidthValue = viewSize.width * workspaceScale
-        var pointHeightValue = viewSize.height * workspaceScale
+            1024 / basePointWidth,
+            600 / basePointHeight)
+        var pointWidthValue = basePointWidth * workspaceScale
+        var pointHeightValue = basePointHeight * workspaceScale
 
         // Each HEVC band is full desktop width. Fit both axes together so a
         // large or unusually shaped window cannot negotiate a coded dimension
@@ -65,7 +89,8 @@ struct RemoteDisplaySize: Sendable, Equatable {
         // 16-pixel codec boundary. Quantize in point space so Match Client can
         // accept arbitrary window shapes while preserving an exact 2× backing
         // ratio (8 points × 2 = 16 pixels) instead of silently falling to 1×.
-        let pointAlignment: CGFloat = 8
+        // A requested 1× display aligns its points to 16 instead.
+        let pointAlignment = CGFloat(16 / uiScale)
         // When the fps cap engaged, alignment must not round back up across
         // the area threshold it just enforced.
         let alignmentRounding: FloatingPointRoundingRule =
