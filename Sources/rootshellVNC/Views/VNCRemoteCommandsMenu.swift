@@ -15,29 +15,31 @@ enum VNCDesktopCommand: Equatable {
 }
 
 /// The same Commands menu as the HUD (Editing, Apps and Windows, Documents and Tabs, Special Keys, Mac Specific,
-/// Other Commands). The view that has `controls` sends the keys. `platform`: whose shortcuts to show.
+/// Other Commands). The view that has `controls` sends the keys, and the menu shows that view's platform
+/// (`VNCDesktopControls.commandPlatform`), so a title always names the keys that are sent.
 public struct VNCRemoteCommandsMenu: View {
     let controls: VNCDesktopControls
-    let platform: RemoteCommandPlatform
 
-    public init(controls: VNCDesktopControls, platform: RemoteCommandPlatform) {
+    public init(controls: VNCDesktopControls) {
         self.controls = controls
-        self.platform = platform
     }
 
+    private var platform: RemoteCommandPlatform { controls.commandPlatform }
+
     public var body: some View {
-        Menu {
+        let platform = platform
+        return Menu {
             Menu(String(localized: "Editing", bundle: .module)) {
-                shortcutButtons(RemoteMenuShortcut.editing)
+                shortcutButtons(RemoteMenuShortcut.editing, platform: platform)
             }
             Menu(String(localized: "Apps and Windows", bundle: .module)) {
-                shortcutButtons(RemoteMenuShortcut.applications)
+                shortcutButtons(RemoteMenuShortcut.applications, platform: platform)
             }
             Menu(String(localized: "Documents and Tabs", bundle: .module)) {
-                shortcutButtons(RemoteMenuShortcut.documents)
+                shortcutButtons(RemoteMenuShortcut.documents, platform: platform)
             }
             Menu(String(localized: "Special Keys", bundle: .module)) {
-                shortcutButtons(RemoteMenuShortcut.keys)
+                shortcutButtons(RemoteMenuShortcut.keys, platform: platform)
                 commandButtons(RemoteCommand.keys)
             }
             if platform == .mac {
@@ -53,7 +55,10 @@ public struct VNCRemoteCommandsMenu: View {
         }
     }
 
-    private func shortcutButtons(_ shortcuts: [RemoteMenuShortcut]) -> some View {
+    private func shortcutButtons(
+        _ shortcuts: [RemoteMenuShortcut],
+        platform: RemoteCommandPlatform
+    ) -> some View {
         ForEach(RemoteMenuShortcut.available(shortcuts, on: platform)) { shortcut in
             Button(shortcut.menuTitle(for: platform)) { controls.send(.shortcut(shortcut)) }
         }

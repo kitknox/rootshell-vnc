@@ -437,6 +437,7 @@ public struct RemoteDesktopView: View {
             // A new controller starts with the view's pointer mode.
             if new.controller != old.controller {
                 desktopControls?.pointerMode = pointerMode
+                desktopControls?.follow(keyboardHandler)
             }
             guard new.controller != nil, old.controller == new.controller else { return }
             #if canImport(UIKit)
@@ -466,6 +467,10 @@ public struct RemoteDesktopView: View {
         // The host's menu shows the current pointer mode.
         .onChange(of: pointerMode, initial: true) { _, mode in
             if desktopControls?.pointerMode != mode { desktopControls?.pointerMode = mode }
+        }
+        // The host's menu shows the shortcuts the keyboard handler sends.
+        .onChange(of: keyboardHandler.commandPlatform, initial: true) {
+            desktopControls?.follow(keyboardHandler)
         }
         #if canImport(UIKit)
         // The overlay's teardown never reports, so its last measurements would

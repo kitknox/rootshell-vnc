@@ -34,6 +34,8 @@ public final class VNCDesktopControls {
     /// The mode of the latest `setPointerMode` call, applied by the view.
     public private(set) var requestedPointerMode: RemotePointerMode = .direct
     public private(set) var pointerModeRequests = 0
+    /// Whose shortcuts the view's keyboard sends. The view keeps it current, so the host menu shows what it sends.
+    public internal(set) var commandPlatform: RemoteCommandPlatform = .other
 
     public init() {}
 
@@ -41,6 +43,12 @@ public final class VNCDesktopControls {
     public func setPointerMode(_ mode: RemotePointerMode) {
         requestedPointerMode = mode
         pointerModeRequests &+= 1
+    }
+
+    /// The view calls this with the keyboard handler that sends the commands, so the menu shows its platform.
+    func follow(_ keyboardHandler: KeyboardInputHandler) {
+        let platform = keyboardHandler.commandPlatform
+        if commandPlatform != platform { commandPlatform = platform }
     }
 
     func send(_ command: VNCDesktopCommand) {
