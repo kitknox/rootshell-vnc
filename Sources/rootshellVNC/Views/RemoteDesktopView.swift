@@ -60,9 +60,7 @@ public enum VNCKeyboardAvoidanceMode: Equatable, Sendable {
 public struct RemoteDesktopView: View {
     @Bindable var session: VNCSession
     @Environment(\.displayScale) private var displayScale
-    #if os(iOS) && !targetEnvironment(macCatalyst)
     @Environment(\.scenePhase) private var scenePhase
-    #endif
 
     @State private var viewport = RemoteViewportState()
     /// Height at the bottom that a docked HUD bar keeps clear of the fitted screen.
@@ -344,6 +342,9 @@ public struct RemoteDesktopView: View {
                     viewport.clampOffset(
                         viewSize: contentSize,
                         framebufferSize: newSize)
+                    if session.configuration.automaticallyLogInAtMacLoginWindow {
+                        presentPendingLoginPasswordPrompt()
+                    }
                 }
                 .onChange(of: hudReserve) { _, reserve in
                     viewport.clampOffset(
@@ -363,13 +364,23 @@ public struct RemoteDesktopView: View {
                 }
                 #if os(iOS) && !targetEnvironment(macCatalyst)
                 .onDisappear { session.releaseHeldRemoteModifiers() }
+                .onChange(of: pointerMode) { _, _ in session.releaseHeldRemoteModifiers() }
+                #endif
                 .onChange(of: scenePhase) { _, phase in
+                    #if os(iOS) && !targetEnvironment(macCatalyst)
                     if phase != .active {
                         session.releaseHeldRemoteModifiers()
                     }
+                    #endif
+                    if phase == .active, session.configuration.automaticallyLogInAtMacLoginWindow {
+                        presentPendingLoginPasswordPrompt()
+                    }
                 }
-                .onChange(of: pointerMode) { _, _ in session.releaseHeldRemoteModifiers() }
-                #endif
+                .onChange(of: keyboardCapture.isCaptured) { _, captured in
+                    if captured, session.configuration.automaticallyLogInAtMacLoginWindow {
+                        presentPendingLoginPasswordPrompt()
+                    }
+                }
                 .onChange(of: session.loginPasswordPromptPending) { _, pending in
                     if pending {
                         presentPendingLoginPasswordPrompt()
@@ -903,6 +914,15 @@ public struct RemoteDesktopView: View {
 
     private func presentPendingLoginPasswordPrompt() {
         guard session.loginPasswordPromptPending else { return }
+        if session.configuration.automaticallyLogInAtMacLoginWindow {
+            let size = session.presentedFramebufferSize
+            guard scenePhase == .active, keyboardCapture.isCaptured,
+                  size.width > 0, size.height > 0 else { return }
+            if session.automaticallySendPendingLoginPassword() {
+                keyboardCapture.noteExternalInput()
+                return
+            }
+        }
         guard session.consumeLoginPasswordPromptRequest() else { return }
         confirmPasswordSend = true
     }

@@ -1042,6 +1042,38 @@ final class AppleLoginPromptTransitionTrackerTests: XCTestCase {
             canSendPassword: false))
     }
 
+    func testAutomaticLoginRequiresCurrentServerStateEncryptionAndAccountAuthentication() {
+        var tracker = AppleLoginPromptTransitionTracker()
+        XCTAssertFalse(tracker.permitsAutomaticSubmission(
+            encryption: .appleComCryption(cipherMode: nil, keyLength: nil, mediaSRTP: false),
+            security: .macAuthentication,
+            hasDeliveredPassword: false))
+
+        XCTAssertTrue(tracker.update(
+            isLoginActive: true, promptEnabled: true, canSendPassword: true))
+        XCTAssertTrue(tracker.permitsAutomaticSubmission(
+            encryption: .appleComCryption(cipherMode: nil, keyLength: nil, mediaSRTP: false),
+            security: .macAuthentication,
+            hasDeliveredPassword: false))
+        XCTAssertFalse(tracker.permitsAutomaticSubmission(
+            encryption: nil, security: .macAuthentication, hasDeliveredPassword: false))
+        XCTAssertFalse(tracker.permitsAutomaticSubmission(
+            encryption: .appleComCryption(cipherMode: nil, keyLength: nil, mediaSRTP: false),
+            security: .vncAuthentication,
+            hasDeliveredPassword: false))
+        XCTAssertFalse(tracker.permitsAutomaticSubmission(
+            encryption: .appleComCryption(cipherMode: nil, keyLength: nil, mediaSRTP: false),
+            security: .macAuthentication,
+            hasDeliveredPassword: true))
+
+        XCTAssertFalse(tracker.update(
+            isLoginActive: false, promptEnabled: true, canSendPassword: true))
+        XCTAssertFalse(tracker.permitsAutomaticSubmission(
+            encryption: .appleComCryption(cipherMode: nil, keyLength: nil, mediaSRTP: false),
+            security: .macAuthentication,
+            hasDeliveredPassword: false))
+    }
+
     func testResetAllowsAConnectedReplacementToPrompt() {
         var tracker = AppleLoginPromptTransitionTracker()
         XCTAssertTrue(tracker.update(

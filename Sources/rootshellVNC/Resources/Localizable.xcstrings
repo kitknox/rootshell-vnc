@@ -2466,6 +2466,38 @@
         }
       }
     },
+    "Automatically Log In to Mac" : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "自动登录 Mac"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "自動登入 Mac"
+          }
+        }
+      }
+    },
+    "Automatically submit the password once when an encrypted Mac session confirms the login window." : {
+      "localizations" : {
+        "zh-Hans" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "加密的 Mac 会话确认登录窗口后，自动提交一次密码。"
+          }
+        },
+        "zh-Hant" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "加密的 Mac 工作階段確認登入視窗後，自動提交一次密碼。"
+          }
+        }
+      }
+    },
     "Backslash" : {
       "comment" : "Remote keyboard command",
       "localizations" : {

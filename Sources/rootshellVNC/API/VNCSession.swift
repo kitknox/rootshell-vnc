@@ -61,6 +61,21 @@ struct AppleLoginPromptTransitionTracker {
         return enteredLogin && promptEnabled && canSendPassword
     }
 
+    func permitsAutomaticSubmission(
+        encryption: VNCContentEncryption?,
+        security: SecurityType?,
+        hasDeliveredPassword: Bool
+    ) -> Bool {
+        guard isLoginActive, !hasDeliveredPassword,
+              case .appleComCryption = encryption else { return false }
+        switch security {
+        case .apple30, .macAuthentication, .appleSRP:
+            return true
+        default:
+            return false
+        }
+    }
+
     mutating func reset() {
         isLoginActive = false
     }
@@ -1817,6 +1832,23 @@ public final class VNCSession {
         return true
     }
 
+    /// Called only by the active viewer. Vision-only detections continue to
+    /// require a confirmation because the framebuffer is remote-controlled.
+    func automaticallySendPendingLoginPassword() -> Bool {
+        guard configuration.promptForLoginPasswordAtLoginWindow,
+              configuration.automaticallyLogInAtMacLoginWindow,
+              !isTraceEnabled,
+              serverUsesAppleModifierConvention,
+              appleLoginPromptTracker.permitsAutomaticSubmission(
+                encryption: negotiatedContentEncryption,
+                security: diagnostics.selectedSecurityType,
+                hasDeliveredPassword: lastLoginPasswordDeliveryNanos != 0),
+              consumeLoginPasswordPromptRequest() else { return false }
+
+        sendLoginPassword()
+        return true
+    }
+
     /// Type the active connection's password, then press Return unless
     /// `pressingReturn` is false. Type-only sends click and clear the field
     /// only while the server reports the Login Window; otherwise they type
@@ -3448,8 +3480,8 @@ public final class VNCSession {
     /// in the wake of a delivery: the unlock and the session handoff bounce
     /// the server's login state — sometimes with stale flags — and those
     /// transients must not present a second dialog for a password that just
-    /// landed. Display logic only — no path here ever sends the password
-    /// without a fresh confirmation.
+    /// landed. This function only offers a prompt. Automatic submission has
+    /// a separate gate in the active viewer.
     private func offerLoginPasswordPrompt(source: String) {
         let sinceDelivery = DispatchTime.now().uptimeNanoseconds
             &- lastLoginPasswordDeliveryNanos
