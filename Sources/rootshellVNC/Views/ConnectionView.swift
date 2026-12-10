@@ -210,14 +210,6 @@ public struct ConnectionView: View {
             Toggle(
                 String(localized: "Prompt at Mac Login", bundle: .module),
                 isOn: $session.configuration.promptForLoginPasswordAtLoginWindow)
-            if session.configuration.promptForLoginPasswordAtLoginWindow {
-                Toggle(
-                    String(localized: "Automatically Log In to Mac", bundle: .module),
-                    isOn: $session.configuration.automaticallyLogInAtMacLoginWindow)
-                Text(String(localized: "Automatically submit the password once when an encrypted Mac session confirms the login window.", bundle: .module))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
             Text(String(
                 localized: "When an Apple Login Window or lock screen is detected, offer to type the saved password.",
                 bundle: .module))

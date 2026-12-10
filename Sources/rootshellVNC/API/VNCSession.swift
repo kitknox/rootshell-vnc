@@ -50,6 +50,7 @@ func normalizedSelectedDisplayRegion(
 /// offered once per entry into the login or lock-screen state.
 struct AppleLoginPromptTransitionTracker {
     private(set) var isLoginActive = false
+    private var biometricRequest: UUID?
 
     mutating func update(
         isLoginActive newValue: Bool,
@@ -58,6 +59,7 @@ struct AppleLoginPromptTransitionTracker {
     ) -> Bool {
         let enteredLogin = newValue && !isLoginActive
         isLoginActive = newValue
+        if !newValue { biometricRequest = nil }
         return enteredLogin && promptEnabled && canSendPassword
     }
 
@@ -76,8 +78,21 @@ struct AppleLoginPromptTransitionTracker {
         }
     }
 
+    mutating func beginBiometricAuthorization() -> UUID {
+        let request = UUID()
+        biometricRequest = request
+        return request
+    }
+
+    mutating func consumeBiometricAuthorization(_ request: UUID) -> Bool {
+        guard biometricRequest == request else { return false }
+        biometricRequest = nil
+        return true
+    }
+
     mutating func reset() {
         isLoginActive = false
+        biometricRequest = nil
     }
 }
 
@@ -1812,6 +1827,12 @@ public final class VNCSession {
         connectionState.isConnected && !(activeCredentials?.password.isEmpty ?? true)
     }
 
+    /// Opting into biometric login leaves typing the remote password as the
+    /// fallback. The existing saved-password shortcuts cannot bypass it.
+    public var canSendSavedPasswordManually: Bool {
+        canSendLoginPassword && !configuration.automaticallyLogInAtMacLoginWindow
+    }
+
     /// Consume a pending Apple Login Window password prompt.
     ///
     /// Returns `true` exactly once for each pending request. Consuming a
@@ -1832,20 +1853,34 @@ public final class VNCSession {
         return true
     }
 
-    /// Called only by the active viewer. Vision-only detections continue to
-    /// require a confirmation because the framebuffer is remote-controlled.
-    func automaticallySendPendingLoginPassword() -> Bool {
-        guard configuration.promptForLoginPasswordAtLoginWindow,
-              configuration.automaticallyLogInAtMacLoginWindow,
-              !isTraceEnabled,
-              serverUsesAppleModifierConvention,
-              appleLoginPromptTracker.permitsAutomaticSubmission(
+    private var canSubmitBiometricLogin: Bool {
+        canSendLoginPassword
+            && configuration.promptForLoginPasswordAtLoginWindow
+            && configuration.automaticallyLogInAtMacLoginWindow
+            && !isTraceEnabled
+            && serverUsesAppleModifierConvention
+            && appleLoginPromptTracker.permitsAutomaticSubmission(
                 encryption: negotiatedContentEncryption,
                 security: diagnostics.selectedSecurityType,
-                hasDeliveredPassword: lastLoginPasswordDeliveryNanos != 0),
-              consumeLoginPasswordPromptRequest() else { return false }
+                hasDeliveredPassword: lastLoginPasswordDeliveryNanos != 0)
+    }
 
-        sendLoginPassword()
+    /// A request belongs to the current server-reported login episode and
+    /// transport. Vision detections alone cannot authorize password sending.
+    func beginBiometricLogin() -> UUID? {
+        guard canSubmitBiometricLogin,
+              consumeLoginPasswordPromptRequest() else { return nil }
+        return appleLoginPromptTracker.beginBiometricAuthorization()
+    }
+
+    func cancelBiometricLogin(_ request: UUID) {
+        _ = appleLoginPromptTracker.consumeBiometricAuthorization(request)
+    }
+
+    func submitBiometricLogin(_ request: UUID) -> Bool {
+        guard appleLoginPromptTracker.consumeBiometricAuthorization(request),
+              canSubmitBiometricLogin else { return false }
+        deliverLoginPassword(pressingReturn: true, keepingFocus: false)
         return true
     }
 
@@ -1860,6 +1895,11 @@ public final class VNCSession {
         pressingReturn: Bool = true,
         keepingFocus: Bool = false
     ) {
+        guard canSendSavedPasswordManually else { return }
+        deliverLoginPassword(pressingReturn: pressingReturn, keepingFocus: keepingFocus)
+    }
+
+    private func deliverLoginPassword(pressingReturn: Bool, keepingFocus: Bool) {
         guard canSendLoginPassword, let password = activeCredentials?.password else { return }
         // Live server state only: lock-screen OCR stays latched for the
         // connection and outlives an unlock no announcement reports.

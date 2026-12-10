@@ -292,9 +292,9 @@ public struct VNCConfiguration: Sendable {
     /// confirm the existing password-send dialog before any input is sent.
     public var promptForLoginPasswordAtLoginWindow: Bool
 
-    /// Submit the active password once in a foreground viewer when an
-    /// encrypted Apple account session reports its Login Window. Opt in
-    /// separately from detection, which retains manual confirmation.
+    /// Require host biometric authorization before submitting the active
+    /// password at an encrypted Apple Login Window. If authorization is
+    /// unavailable, the user types the password in the remote session.
     public var automaticallyLogInAtMacLoginWindow: Bool = false
 
     /// Who draws the remote pointer. Changing this changes which encodings the
