@@ -36,8 +36,8 @@ small standalone viewer used to develop it.
 - Drag-and-drop file transfer with progress and cancel: files dropped on the
   screen copy into the Mac folder they land on, and files dragged to the
   download target on the Mac's screen are saved on the device
-- Remote curtain control and Apple login-window detection with an explicit
-  user-confirmed password-send flow
+- Remote curtain control and Apple login-window detection with password
+  confirmation or opt-in biometric authorization for encrypted Mac account sessions
 
 ### Security and transport
 

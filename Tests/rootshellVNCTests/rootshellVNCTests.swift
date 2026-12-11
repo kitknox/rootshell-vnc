@@ -1042,6 +1042,57 @@ final class AppleLoginPromptTransitionTrackerTests: XCTestCase {
             canSendPassword: false))
     }
 
+    func testAutomaticLoginRequiresCurrentServerStateEncryptionAndAccountAuthentication() {
+        var tracker = AppleLoginPromptTransitionTracker()
+        XCTAssertFalse(tracker.permitsAutomaticSubmission(
+            encryption: .appleComCryption(cipherMode: nil, keyLength: nil, mediaSRTP: false),
+            security: .macAuthentication,
+            hasDeliveredPassword: false))
+
+        XCTAssertTrue(tracker.update(
+            isLoginActive: true, promptEnabled: true, canSendPassword: true))
+        XCTAssertTrue(tracker.permitsAutomaticSubmission(
+            encryption: .appleComCryption(cipherMode: nil, keyLength: nil, mediaSRTP: false),
+            security: .macAuthentication,
+            hasDeliveredPassword: false))
+        XCTAssertFalse(tracker.permitsAutomaticSubmission(
+            encryption: nil, security: .macAuthentication, hasDeliveredPassword: false))
+        XCTAssertFalse(tracker.permitsAutomaticSubmission(
+            encryption: .appleComCryption(cipherMode: nil, keyLength: nil, mediaSRTP: false),
+            security: .vncAuthentication,
+            hasDeliveredPassword: false))
+        XCTAssertFalse(tracker.permitsAutomaticSubmission(
+            encryption: .appleComCryption(cipherMode: nil, keyLength: nil, mediaSRTP: false),
+            security: .macAuthentication,
+            hasDeliveredPassword: true))
+
+        XCTAssertFalse(tracker.update(
+            isLoginActive: false, promptEnabled: true, canSendPassword: true))
+        XCTAssertFalse(tracker.permitsAutomaticSubmission(
+            encryption: .appleComCryption(cipherMode: nil, keyLength: nil, mediaSRTP: false),
+            security: .macAuthentication,
+            hasDeliveredPassword: false))
+    }
+
+    func testBiometricApprovalIsSingleUseAndBoundToTheCurrentLoginEpisode() {
+        var tracker = AppleLoginPromptTransitionTracker()
+        _ = tracker.update(isLoginActive: true, promptEnabled: true, canSendPassword: true)
+        let first = tracker.beginBiometricAuthorization()
+        XCTAssertTrue(tracker.consumeBiometricAuthorization(first))
+        XCTAssertFalse(tracker.consumeBiometricAuthorization(first))
+
+        let stale = tracker.beginBiometricAuthorization()
+        _ = tracker.update(isLoginActive: false, promptEnabled: true, canSendPassword: true)
+        _ = tracker.update(isLoginActive: true, promptEnabled: true, canSendPassword: true)
+        let current = tracker.beginBiometricAuthorization()
+        XCTAssertFalse(tracker.consumeBiometricAuthorization(stale))
+        XCTAssertTrue(tracker.consumeBiometricAuthorization(current))
+
+        let disconnected = tracker.beginBiometricAuthorization()
+        tracker.reset()
+        XCTAssertFalse(tracker.consumeBiometricAuthorization(disconnected))
+    }
+
     func testResetAllowsAConnectedReplacementToPrompt() {
         var tracker = AppleLoginPromptTransitionTracker()
         XCTAssertTrue(tracker.update(

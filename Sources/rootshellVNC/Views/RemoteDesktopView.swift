@@ -60,9 +60,7 @@ public enum VNCKeyboardAvoidanceMode: Equatable, Sendable {
 public struct RemoteDesktopView: View {
     @Bindable var session: VNCSession
     @Environment(\.displayScale) private var displayScale
-    #if os(iOS) && !targetEnvironment(macCatalyst)
     @Environment(\.scenePhase) private var scenePhase
-    #endif
 
     @State private var viewport = RemoteViewportState()
     /// Height at the bottom that a docked HUD bar keeps clear of the fitted screen.
@@ -74,6 +72,11 @@ public struct RemoteDesktopView: View {
     @State private var pinchZoomsRemoteApp = false
     #endif
     @State private var confirmPasswordSend = false
+    @State private var biometricLogin: BiometricLogin?
+    private enum BiometricLogin {
+        case authenticating(UUID, Task<Void, Never>)
+        case approved(UUID)
+    }
     @State private var curtainPromptPresented = false
     @State private var keyboardCapture: VNCKeyboardCapture
     #if canImport(UIKit)
@@ -120,6 +123,7 @@ public struct RemoteDesktopView: View {
     /// viewed on and what the user asked for.
     private let cursorHeight: CGFloat
     private let touchGestures: RemoteTouchGestureConfiguration
+    private let authenticateMacLogin: (@MainActor () async -> Bool)?
 
     #if canImport(UIKit)
     /// A host-provided accessory can remain visible without the software
@@ -147,11 +151,13 @@ public struct RemoteDesktopView: View {
         onSharedClipboardUserChange: (@MainActor (Bool) -> Void)? = nil,
         hostOwnsRecoveryChrome: Bool = false,
         brightnessGain: Double = 1.0,
-        hudMenuExtras: VNCHUDMenuExtras = VNCHUDMenuExtras()
+        hudMenuExtras: VNCHUDMenuExtras = VNCHUDMenuExtras(),
+        authenticateMacLogin: (@MainActor () async -> Bool)? = nil
     ) {
         self.session = session
         self.hostOwnsRecoveryChrome = hostOwnsRecoveryChrome
         self.hudMenuExtras = hudMenuExtras
+        self.authenticateMacLogin = authenticateMacLogin
         self._viewportPanningMode = State(initialValue: initialViewportPanningMode)
         self._pointerMode = State(initialValue: initialPointerMode)
         self.pointerSpeed = pointerSpeed
@@ -344,6 +350,9 @@ public struct RemoteDesktopView: View {
                     viewport.clampOffset(
                         viewSize: contentSize,
                         framebufferSize: newSize)
+                    if session.configuration.automaticallyLogInAtMacLoginWindow {
+                        presentPendingLoginPasswordPrompt()
+                    }
                 }
                 .onChange(of: hudReserve) { _, reserve in
                     viewport.clampOffset(
@@ -363,13 +372,25 @@ public struct RemoteDesktopView: View {
                 }
                 #if os(iOS) && !targetEnvironment(macCatalyst)
                 .onDisappear { session.releaseHeldRemoteModifiers() }
+                .onChange(of: pointerMode) { _, _ in session.releaseHeldRemoteModifiers() }
+                #endif
+                .onDisappear { cancelBiometricLogin() }
                 .onChange(of: scenePhase) { _, phase in
+                    if phase == .background { cancelBiometricLogin() }
+                    #if os(iOS) && !targetEnvironment(macCatalyst)
                     if phase != .active {
                         session.releaseHeldRemoteModifiers()
                     }
+                    #endif
+                    if phase == .active, session.configuration.automaticallyLogInAtMacLoginWindow {
+                        presentPendingLoginPasswordPrompt()
+                    }
                 }
-                .onChange(of: pointerMode) { _, _ in session.releaseHeldRemoteModifiers() }
-                #endif
+                .onChange(of: keyboardCapture.isCaptured) { _, captured in
+                    if captured, session.configuration.automaticallyLogInAtMacLoginWindow {
+                        presentPendingLoginPasswordPrompt()
+                    }
+                }
                 .onChange(of: session.loginPasswordPromptPending) { _, pending in
                     if pending {
                         presentPendingLoginPasswordPrompt()
@@ -390,6 +411,7 @@ public struct RemoteDesktopView: View {
                         updateRemoteDisplaySize(for: geometry.size)
                         #endif
                     } else {
+                        cancelBiometricLogin()
                         confirmPasswordSend = false
                         curtainPromptPresented = false
                     }
@@ -879,7 +901,7 @@ public struct RemoteDesktopView: View {
     /// Absent, not greyed out, while there is no password to type.
     @ViewBuilder
     private var passwordButton: some View {
-        if session.canSendLoginPassword {
+        if session.canSendSavedPasswordManually {
             Button {
                 requestPasswordSend()
             } label: {
@@ -929,14 +951,60 @@ public struct RemoteDesktopView: View {
     }
 
     private func requestPasswordSend() {
-        guard session.canSendLoginPassword else { return }
+        guard session.canSendSavedPasswordManually else { return }
         confirmPasswordSend = true
     }
 
     private func presentPendingLoginPasswordPrompt() {
-        guard session.loginPasswordPromptPending else { return }
-        guard session.consumeLoginPasswordPromptRequest() else { return }
-        confirmPasswordSend = true
+        guard session.configuration.automaticallyLogInAtMacLoginWindow else {
+            guard session.loginPasswordPromptPending,
+                  session.consumeLoginPasswordPromptRequest() else { return }
+            confirmPasswordSend = true
+            return
+        }
+
+        let size = session.presentedFramebufferSize
+        guard scenePhase == .active, keyboardCapture.isCaptured,
+              size.width > 0, size.height > 0 else { return }
+        if case .approved(let request) = biometricLogin {
+            biometricLogin = nil
+            if session.submitBiometricLogin(request) {
+                keyboardCapture.noteExternalInput()
+            }
+            return
+        }
+        guard biometricLogin == nil, session.loginPasswordPromptPending else { return }
+        guard let authenticateMacLogin, let request = session.beginBiometricLogin() else {
+            _ = session.consumeLoginPasswordPromptRequest()
+            return
+        }
+
+        let task = Task { @MainActor in
+            let approved = await authenticateMacLogin()
+            guard !Task.isCancelled else { return }
+            if approved {
+                biometricLogin = .approved(request)
+                // The system prompt can leave the scene briefly inactive.
+                presentPendingLoginPasswordPrompt()
+            } else {
+                biometricLogin = nil
+                session.cancelBiometricLogin(request)
+            }
+        }
+        biometricLogin = .authenticating(request, task)
+    }
+
+    private func cancelBiometricLogin() {
+        switch biometricLogin {
+        case .authenticating(let request, let task):
+            task.cancel()
+            session.cancelBiometricLogin(request)
+        case .approved(let request):
+            session.cancelBiometricLogin(request)
+        case nil:
+            break
+        }
+        biometricLogin = nil
     }
 
     private func requestDictation() {

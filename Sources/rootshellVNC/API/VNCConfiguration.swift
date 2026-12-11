@@ -298,6 +298,11 @@ public struct VNCConfiguration: Sendable {
     /// confirm the existing password-send dialog before any input is sent.
     public var promptForLoginPasswordAtLoginWindow: Bool
 
+    /// Require host biometric authorization before submitting the active
+    /// password at an encrypted Apple Login Window. If authorization is
+    /// unavailable, the user types the password in the remote session.
+    public var automaticallyLogInAtMacLoginWindow: Bool = false
+
     /// Who draws the remote pointer. Changing this changes which encodings the
     /// session advertises, so it takes effect only on a new connection.
     public var cursorRendering: VNCCursorRendering
