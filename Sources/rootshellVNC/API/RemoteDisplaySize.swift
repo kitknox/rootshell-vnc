@@ -19,10 +19,11 @@ struct RemoteDisplaySize: Sendable, Equatable {
     let pointHeight: UInt16
 
     /// A virtual display of a size the user chose, in whole points. It gets
-    /// 2x2 pixels per point while that stays in the 60 fps tier, else one
-    /// pixel per point. Nil for a size the codec cannot carry: smaller than
-    /// 640x480 points, wider or taller than the decoder takes, or not whole
-    /// 16-pixel columns and 8-pixel rows.
+    /// 2x2 pixels per point while that stays in the 60 fps tier and within
+    /// the decoder's width and height, else one pixel per point. Nil for a
+    /// size the codec cannot carry: smaller than 640x480 points, wider or
+    /// taller than the decoder takes, or not whole 16-pixel columns and
+    /// 8-pixel rows.
     static func fixed(pointSize: CGSize) -> RemoteDisplaySize? {
         guard pointSize.width.isFinite, pointSize.height.isFinite,
               pointSize.width >= 640, pointSize.height >= 480,
@@ -30,7 +31,11 @@ struct RemoteDisplaySize: Sendable, Equatable {
               pointSize.height <= maximumDecodedPixelDimension else { return nil }
         let pointWidth = Int(pointSize.width.rounded(.down))
         let pointHeight = Int(pointSize.height.rounded(.down))
+        // 2x only while it stays in the 60 fps tier and within the decoder on
+        // both axes; 1x always fits the decoder (checked above).
         let retinaFits = CGFloat(pointWidth * 2) * CGFloat(pointHeight * 2) <= maximumSustained60FPSPixelArea
+            && CGFloat(pointWidth * 2) <= maximumDecodedPixelDimension
+            && CGFloat(pointHeight * 2) <= maximumDecodedPixelDimension
         let scale = retinaFits ? 2 : 1
         let pixelWidth = pointWidth * scale
         let pixelHeight = pointHeight * scale

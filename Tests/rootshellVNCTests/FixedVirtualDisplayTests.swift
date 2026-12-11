@@ -67,6 +67,102 @@ final class FixedVirtualDisplayTests: XCTestCase {
         XCTAssertEqual(size?.pointWidth, 1280)
     }
 
+    func testSizesTooWideForTwoPixelsPerPointFallToOne() {
+        // 6400x1200 fits the 60 fps area but not the 5120-pixel decoder width.
+        XCTAssertEqual(
+            RemoteDisplaySize.fixed(pointSize: CGSize(width: 3200, height: 600)),
+            RemoteDisplaySize(pixelWidth: 3200, pixelHeight: 600, pointWidth: 3200, pointHeight: 600))
+        XCTAssertEqual(
+            RemoteDisplaySize.fixed(pointSize: CGSize(width: 640, height: 2800))?.pixelHeight, 2800,
+            "1280x5600 fits the area but not the decoder height")
+    }
+
+    func testARefusedSizeKeepsTheMirroredDisplayDensity() {
+        var configuration = VNCConfiguration(
+            videoQualityMode: .adaptive, displaySizingMode: .matchClient)
+        configuration.fixedVirtualDisplayPointSize = CGSize(width: 1366, height: 768)
+        let session = VNCSession(configuration: configuration)
+        session.matchClientPixelDensity = 1
+        let view = CGSize(width: 1280, height: 800)
+        let size = session.matchingClientDisplaySize(viewSize: view, displayScale: 2)
+        XCTAssertEqual(size, RemoteDisplaySize.matching(viewSize: view, pixelDensity: 1))
+        XCTAssertEqual(size?.pixelWidth, 1280, "a 1x mirror, not twice the view")
+    }
+
+    func testAFixedSizeWinsOverTheMirroredDisplayDensity() {
+        var configuration = VNCConfiguration(
+            videoQualityMode: .adaptive, displaySizingMode: .matchClient)
+        configuration.fixedVirtualDisplayPointSize = CGSize(width: 1440, height: 900)
+        let session = VNCSession(configuration: configuration)
+        session.matchClientPixelDensity = 1
+        let size = session.matchingClientDisplaySize(
+            viewSize: CGSize(width: 1280, height: 800), displayScale: 2)
+        XCTAssertEqual(size?.pixelWidth, 2880)
+    }
+
+    func testConnectingBeforeAViewportStagesTheFixedSize() {
+        var configuration = VNCConfiguration(
+            videoQualityMode: .adaptive, displaySizingMode: .matchClient)
+        configuration.fixedVirtualDisplayPointSize = CGSize(width: 1920, height: 1080)
+        let session = VNCSession(configuration: configuration)
+        XCTAssertNil(session.preparedClientDisplaySize, "no viewport yet")
+        XCTAssertEqual(
+            session.stageClientDisplaySizeForConnect(),
+            RemoteDisplaySize(pixelWidth: 3840, pixelHeight: 2160, pointWidth: 1920, pointHeight: 1080))
+    }
+
+    func testConnectingWithoutAFixedSizeOrViewportRequestsNothing() {
+        let session = VNCSession(configuration: VNCConfiguration(
+            videoQualityMode: .adaptive, displaySizingMode: .matchClient))
+        XCTAssertNil(session.stageClientDisplaySizeForConnect())
+    }
+
+    func testChangingTheFixedSizeRestagesWithoutAViewport() {
+        let session = VNCSession(configuration: VNCConfiguration(
+            videoQualityMode: .adaptive, displaySizingMode: .matchClient))
+        session.configuration.fixedVirtualDisplayPointSize = CGSize(width: 1440, height: 900)
+        XCTAssertEqual(session.preparedClientDisplaySize?.pointWidth, 1440)
+        session.configuration.fixedVirtualDisplayPointSize = nil
+        XCTAssertNil(session.preparedClientDisplaySize)
+    }
+
+    func testChangingTheFixedSizeRestagesFromTheLastViewport() {
+        let session = VNCSession(configuration: VNCConfiguration(
+            videoQualityMode: .adaptive, displaySizingMode: .matchClient))
+        session.updateRemoteDisplaySize(viewSize: CGSize(width: 1280, height: 800), displayScale: 2)
+        XCTAssertEqual(session.preparedClientDisplaySize?.pointWidth, 1280)
+        session.configuration.fixedVirtualDisplayPointSize = CGSize(width: 1920, height: 1080)
+        XCTAssertEqual(session.preparedClientDisplaySize?.pointWidth, 1920)
+        session.configuration.fixedVirtualDisplayPointSize = nil
+        XCTAssertEqual(session.preparedClientDisplaySize?.pointWidth, 1280, "the window decides again")
+    }
+
+    func testReassigningTheSameConfigurationKeepsTheStagedSize() {
+        // Hosts (rootshell, OpenScreens) assign the whole configuration before connecting.
+        let session = VNCSession(configuration: VNCConfiguration(
+            videoQualityMode: .adaptive, displaySizingMode: .matchClient))
+        session.updateRemoteDisplaySize(viewSize: CGSize(width: 1280, height: 800), displayScale: 2)
+        session.matchClientPixelDensity = 1
+        let staged = session.preparedClientDisplaySize
+        session.configuration = session.configuration
+        XCTAssertEqual(session.preparedClientDisplaySize, staged)
+    }
+
+    func testAChangeWhileSuspendedStaysPendingUntilConnected() {
+        let session = VNCSession(configuration: VNCConfiguration(
+            videoQualityMode: .adaptive, displaySizingMode: .matchClient))
+        session.suspendsRemoteDisplaySizeUpdates = true
+        session.configuration.fixedVirtualDisplayPointSize = CGSize(width: 1440, height: 900)
+        XCTAssertEqual(session.preparedClientDisplaySize?.pointWidth, 1440)
+        XCTAssertTrue(session.clientDisplaySizeRequestPending)
+        // Resuming without a connection cannot send it yet.
+        session.suspendsRemoteDisplaySizeUpdates = false
+        XCTAssertTrue(session.clientDisplaySizeRequestPending)
+        // The connect-time request carries it.
+        XCTAssertEqual(session.stageClientDisplaySizeForConnect()?.pointWidth, 1440)
+        XCTAssertFalse(session.clientDisplaySizeRequestPending)
+    }
+
     func testOtherSizingModesIgnoreTheFixedSize() {
         var configuration = VNCConfiguration(
             videoQualityMode: .adaptive, displaySizingMode: .matchClient)

@@ -969,6 +969,12 @@ public final class VNCSession {
                 || configuration.enableProtocolTrace != oldValue.enableProtocolTrace {
                 syncStandardPipelineConfiguration()
             }
+            // Only a change of the fixed size itself: hosts reassign the whole
+            // configuration before each connect, which must not resize.
+            if configuration.fixedVirtualDisplayPointSize
+                != oldValue.fixedVirtualDisplayPointSize {
+                reapplyClientDisplaySize()
+            }
         }
     }
 
@@ -1139,10 +1145,14 @@ public final class VNCSession {
     /// a multi-megabyte reference picture before it can request its virtual
     /// display.
     @ObservationIgnored
-    private var preparedClientDisplaySize: RemoteDisplaySize?
+    private(set) var preparedClientDisplaySize: RemoteDisplaySize?
     /// Latest viewport reported while size updates were suspended.
     @ObservationIgnored
     private var deferredDisplaySizeUpdate: (viewSize: CGSize, displayScale: CGFloat)?
+    /// A fixed size changed while it could not be sent (updates suspended, or
+    /// the connection not yet ready). Sent on resume or once connected.
+    @ObservationIgnored
+    private(set) var clientDisplaySizeRequestPending = false
     /// Latest viewport reported, so a density change can request again.
     @ObservationIgnored
     private var lastClientDisplayViewport: (viewSize: CGSize, displayScale: CGFloat)?
@@ -1170,12 +1180,14 @@ public final class VNCSession {
     }
 
     private func applyDeferredDisplaySizeUpdate() {
-        guard !displaySizeUpdatesSuspended,
-              let deferred = deferredDisplaySizeUpdate else { return }
-        deferredDisplaySizeUpdate = nil
-        updateRemoteDisplaySize(
-            viewSize: deferred.viewSize,
-            displayScale: deferred.displayScale)
+        guard !displaySizeUpdatesSuspended else { return }
+        if let deferred = deferredDisplaySizeUpdate {
+            deferredDisplaySizeUpdate = nil
+            updateRemoteDisplaySize(
+                viewSize: deferred.viewSize,
+                displayScale: deferred.displayScale)
+        }
+        sendPendingClientDisplaySize()
     }
     /// Single drain task for the ordered input queue. Gesture callbacks are
     /// synchronous, but transport writes are async; one pump prevents a release
@@ -2275,6 +2287,60 @@ public final class VNCSession {
         connectionStateObservers.removeValue(forKey: id)
     }
 
+    private var isMatchClientEnabled: Bool {
+        configuration.displaySizingMode == .matchClient
+            && ProcessInfo.processInfo.environment[
+                "ROOTSHELL_VNC_DISABLE_MATCH_CLIENT"] != "1"
+    }
+
+    /// The configured fixed virtual display, when Match Client is on and the
+    /// codec can carry it. It needs no viewport, so a host that connects
+    /// before presenting the view still gets it.
+    var fixedClientDisplaySize: RemoteDisplaySize? {
+        guard isMatchClientEnabled,
+              let pointSize = configuration.fixedVirtualDisplayPointSize else { return nil }
+        return RemoteDisplaySize.fixed(pointSize: pointSize)
+    }
+
+    /// The size a new transport requests before media setup. A fixed size
+    /// needs no viewport, so it is staged even when the host connects before
+    /// presenting the view.
+    func stageClientDisplaySizeForConnect() -> RemoteDisplaySize? {
+        guard configuration.displaySizingMode == .matchClient else { return nil }
+        clientDisplaySizeRequestPending = false
+        if let fixed = fixedClientDisplaySize {
+            preparedClientDisplaySize = fixed
+        }
+        return preparedClientDisplaySize
+    }
+
+    /// The fixed size changed: request again from the last viewport, or, before
+    /// any viewport, stage (and on a live session request) the fixed size alone.
+    /// What cannot be sent now is sent on resume or once connected.
+    private func reapplyClientDisplaySize() {
+        clientDisplaySizeRequestPending = true
+        if let viewport = lastClientDisplayViewport {
+            updateRemoteDisplaySize(
+                viewSize: viewport.viewSize,
+                displayScale: viewport.displayScale)
+        } else {
+            // Without a viewport only a fixed size can have been staged.
+            preparedClientDisplaySize = fixedClientDisplaySize
+        }
+        sendPendingClientDisplaySize()
+    }
+
+    private func sendPendingClientDisplaySize() {
+        guard clientDisplaySizeRequestPending,
+              !displaySizeUpdatesSuspended,
+              connectionState.isConnected else { return }
+        guard isMatchClientEnabled, let prepared = preparedClientDisplaySize else {
+            clientDisplaySizeRequestPending = false
+            return
+        }
+        requestClientDisplaySize(prepared)
+    }
+
     /// Debounce viewport/rotation changes and request a matching remote display
     /// when the user selected Match Client. The transport capability-gates both
     /// Apple's virtual-display command and standard RFB SetDesktopSize.
@@ -2282,16 +2348,10 @@ public final class VNCSession {
         viewSize: CGSize,
         displayScale _: CGFloat
     ) -> RemoteDisplaySize? {
-        guard configuration.displaySizingMode == .matchClient,
-              ProcessInfo.processInfo.environment[
-                "ROOTSHELL_VNC_DISABLE_MATCH_CLIENT"] != "1" else { return nil }
-        // A virtual display that keeps one size; otherwise the window (and
-        // the density of the display it is mirrored to) decides.
-        if let fixed = configuration.fixedVirtualDisplayPointSize,
-           let size = RemoteDisplaySize.fixed(pointSize: fixed) {
-            return size
-        }
-        let size = RemoteDisplaySize.matching(
+        guard isMatchClientEnabled else { return nil }
+        // A valid fixed size wins; otherwise the window (and the density of
+        // the display it is mirrored to) decides.
+        let size = fixedClientDisplaySize ?? RemoteDisplaySize.matching(
             viewSize: viewSize,
             pixelDensity: matchClientPixelDensity)
         if RenderCommitStats.shared != nil, let size {
@@ -2318,10 +2378,14 @@ public final class VNCSession {
         // ConnectionView supplies the viewport before connecting; the remote
         // desktop view keeps it current for window changes and device rotation.
         preparedClientDisplaySize = requested
+        requestClientDisplaySize(requested)
+    }
 
+    private func requestClientDisplaySize(_ requested: RemoteDisplaySize) {
         guard connectionState.isConnected,
-              let transport = transportSession,
-              requested != lastRequestedClientDisplaySize else { return }
+              let transport = transportSession else { return }
+        clientDisplaySizeRequestPending = false
+        guard requested != lastRequestedClientDisplaySize else { return }
 
         if isHighPerformanceMode {
             restartAppleLoginVisionForDisplayTransition(
@@ -2338,6 +2402,14 @@ public final class VNCSession {
                       self.transportSession === transport,
                       self.connectionState.isConnected,
                       self.configuration.displaySizingMode == .matchClient else { return }
+                // The host withdrew this target (a cleared fixed size) while
+                // it waited: send nothing, and let the same size be asked again.
+                guard self.preparedClientDisplaySize == requested else {
+                    if self.lastRequestedClientDisplaySize == requested {
+                        self.lastRequestedClientDisplaySize = nil
+                    }
+                    return
+                }
                 let disposition = try await transport.requestRemoteDisplaySize(
                     pixelWidth: requested.pixelWidth,
                     pixelHeight: requested.pixelHeight,
@@ -2689,6 +2761,8 @@ public final class VNCSession {
         hasEstablishedConnection = true
         lastError = nil
         connectionState = .connected
+        // A fixed size changed after the transport staged its request.
+        sendPendingClientDisplaySize()
     }
 
     /// A zero-sized ServerInit makes Apple's display layout authoritative for
@@ -4056,8 +4130,7 @@ public final class VNCSession {
         // A new transport starts without HDR (see `setVirtualDisplayHDR`).
         isVirtualDisplayHDREnabled = false
 
-        if configuration.displaySizingMode == .matchClient,
-           let preparedClientDisplaySize {
+        if let preparedClientDisplaySize = stageClientDisplaySizeForConnect() {
             _ = try await transport.requestRemoteDisplaySize(
                 pixelWidth: preparedClientDisplaySize.pixelWidth,
                 pixelHeight: preparedClientDisplaySize.pixelHeight,
