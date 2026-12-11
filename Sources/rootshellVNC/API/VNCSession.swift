@@ -1143,6 +1143,22 @@ public final class VNCSession {
     /// Latest viewport reported while size updates were suspended.
     @ObservationIgnored
     private var deferredDisplaySizeUpdate: (viewSize: CGSize, displayScale: CGFloat)?
+    /// Latest viewport reported, so a density change can request again.
+    @ObservationIgnored
+    private var lastClientDisplayViewport: (viewSize: CGSize, displayScale: CGFloat)?
+
+    /// Pixels per view point on the display that finally shows this session,
+    /// when the host mirrors the view somewhere other than the client's own
+    /// screen (an external display). Match Client then requests exactly those
+    /// pixels; nil matches the client's screen.
+    @ObservationIgnored
+    public var matchClientPixelDensity: CGFloat? {
+        didSet {
+            guard matchClientPixelDensity != oldValue,
+                  let viewport = lastClientDisplayViewport else { return }
+            updateRemoteDisplaySize(viewSize: viewport.viewSize, displayScale: viewport.displayScale)
+        }
+    }
     /// Set while the host scene is inactive. Leaving hides the software
     /// keyboard and the pane grows behind the app switcher; sending that size
     /// would leave a stale framebuffer on return and resize the Mac twice.
@@ -2269,12 +2285,15 @@ public final class VNCSession {
         guard configuration.displaySizingMode == .matchClient,
               ProcessInfo.processInfo.environment[
                 "ROOTSHELL_VNC_DISABLE_MATCH_CLIENT"] != "1" else { return nil }
-        // A virtual display that keeps one size.
+        // A virtual display that keeps one size; otherwise the window (and
+        // the density of the display it is mirrored to) decides.
         if let fixed = configuration.fixedVirtualDisplayPointSize,
            let size = RemoteDisplaySize.fixed(pointSize: fixed) {
             return size
         }
-        let size = RemoteDisplaySize.matching(viewSize: viewSize)
+        let size = RemoteDisplaySize.matching(
+            viewSize: viewSize,
+            pixelDensity: matchClientPixelDensity)
         if RenderCommitStats.shared != nil, let size {
             VNCLogger(category: "RenderStats").debug(
                 "DISPLAYREQ pixels=\(size.pixelWidth)x\(size.pixelHeight) "
@@ -2287,6 +2306,7 @@ public final class VNCSession {
         viewSize: CGSize,
         displayScale: CGFloat
     ) {
+        lastClientDisplayViewport = (viewSize, displayScale)
         if displaySizeUpdatesSuspended {
             deferredDisplaySizeUpdate = (viewSize, displayScale)
             return

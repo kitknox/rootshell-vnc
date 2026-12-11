@@ -1772,6 +1772,54 @@ final class RemoteDisplaySizeTests: XCTestCase {
         }
     }
 
+    // Mirrored to an external display: the remote takes the pixels shown there.
+
+    func testMirrored1080pStageGetsNative1xPixels() throws {
+        // 1920×1080 display at zoom 1.25: a 1536×864-point stage.
+        let r = try XCTUnwrap(RemoteDisplaySize.matching(
+            viewSize: CGSize(width: 1536, height: 864), pixelDensity: 1.25))
+        // Bands sit on 16-pixel boundaries, so 1080 rows code as 1088.
+        XCTAssertEqual(r.pixelWidth, 1920)
+        XCTAssertEqual(r.pixelHeight, 1088)
+        XCTAssertEqual(r.pointWidth, 1920)
+        XCTAssertEqual(r.pointHeight, 1088)
+    }
+
+    func testMirrored4KStageGetsNative2xPixels() throws {
+        // 3840×2160 display at zoom 2.5: the same 1536×864-point stage.
+        let r = try XCTUnwrap(RemoteDisplaySize.matching(
+            viewSize: CGSize(width: 1536, height: 864), pixelDensity: 2.5))
+        XCTAssertEqual(r.pixelWidth, 3840)
+        XCTAssertEqual(r.pixelHeight, 2160)
+        XCTAssertEqual(r.pointWidth, 1920)
+        XCTAssertEqual(r.pointHeight, 1080)
+    }
+
+    func testMirrored1xAlignsPixelsToSixteen() throws {
+        let r = try XCTUnwrap(RemoteDisplaySize.matching(
+            viewSize: CGSize(width: 1111, height: 777), pixelDensity: 1.25))
+        XCTAssertEqual(r.pixelWidth, r.pointWidth)
+        XCTAssertEqual(Int(r.pixelWidth) % 16, 0)
+        XCTAssertEqual(Int(r.pixelHeight) % 16, 0)
+    }
+
+    func testDense2xBelowMinimumWorkspaceUses1x() throws {
+        // 960×540 points at density 2 cover 1920×1080 pixels; 2× would be
+        // expanded past them to reach the 1024×600-point minimum.
+        let r = try XCTUnwrap(RemoteDisplaySize.matching(
+            viewSize: CGSize(width: 960, height: 540), pixelDensity: 2))
+        XCTAssertEqual(r.pixelWidth, 1920)
+        XCTAssertEqual(r.pixelHeight, 1088)
+        XCTAssertEqual(r.pixelWidth, r.pointWidth)
+    }
+
+    func testNoDensityKeepsClientSizing() {
+        let size = CGSize(width: 1330, height: 957)
+        XCTAssertEqual(
+            RemoteDisplaySize.matching(viewSize: size, pixelDensity: nil),
+            RemoteDisplaySize.matching(viewSize: size))
+    }
+
     func testCoreLoggedViewSizeRequests2656By1920Pixels() {
         let r = RemoteDisplaySize.matching(viewSize: CGSize(width: 1330, height: 957))
         XCTAssertEqual(r?.pixelWidth, 2656)
