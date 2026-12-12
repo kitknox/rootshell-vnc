@@ -49,20 +49,39 @@ func normalizedSelectedDisplayRegion(
 /// repeatedly while a layout is stable, but a password prompt should only be
 /// offered once per entry into the login or lock-screen state.
 struct AppleLoginPromptTransitionTracker {
-    private(set) var isLoginActive = false
+    private(set) var state: AppleRemoteSessionState?
+    var isLoginActive: Bool { state?.requiresLogin == true }
+    private var receivedPicture = false
+    private var awaitingPicture = false
 
     mutating func update(
-        isLoginActive newValue: Bool,
+        state newState: AppleRemoteSessionState,
         promptEnabled: Bool,
-        canSendPassword: Bool
+        canSendPassword: Bool,
+        waitForFirstPicture: Bool = false
     ) -> Bool {
-        let enteredLogin = newValue && !isLoginActive
-        isLoginActive = newValue
-        return enteredLogin && promptEnabled && canSendPassword
+        let enteredLogin = newState.requiresLogin && !isLoginActive
+        state = newState
+        guard newState.requiresLogin, promptEnabled, canSendPassword else {
+            awaitingPicture = false
+            return false
+        }
+        guard enteredLogin else { return false }
+        awaitingPicture = waitForFirstPicture && !receivedPicture
+        return !awaitingPicture
+    }
+
+    /// Match Client can report a lock before its virtual display accepts input.
+    /// Defer the offer, never an approved password or a password retry.
+    mutating func notePicture() -> Bool {
+        guard !receivedPicture else { return false }
+        receivedPicture = true
+        defer { awaitingPicture = false }
+        return awaitingPicture
     }
 
     mutating func reset() {
-        isLoginActive = false
+        self = Self()
     }
 }
 
@@ -1916,37 +1935,39 @@ public final class VNCSession {
     }
 
     /// Type the active connection's password, then press Return unless
-    /// `pressingReturn` is false. Type-only sends click and clear the field
-    /// only while the server reports the Login Window; otherwise they type
-    /// into the current focus.
-    /// `keepingFocus` skips that click and clear outside the Login Window even
-    /// when Return follows, for a field the user already chose.
+    /// `pressingReturn` is false. A reported lock screen or Login Window
+    /// gets a fresh field. Otherwise keep the current focus on Macs reporting
+    /// session state, including lock screens detected only by Vision.
+    /// Without login information, `keepingFocus` skips the usual click and
+    /// clear before submitting. Type-only always preserves focus in that case.
     /// Callers should obtain confirmation before invoking this method.
     public func sendLoginPassword(
         pressingReturn: Bool = true,
         keepingFocus: Bool = false
     ) {
         guard canSendLoginPassword, let password = activeCredentials?.password else { return }
-        // Live server state only: lock-screen OCR stays latched for the
-        // connection and outlives an unlock no announcement reports.
-        let focusesField = Self.loginPasswordFocusesField(
+        let focusMethod = Self.loginPasswordFocus(
             pressingReturn: pressingReturn,
             keepingFocus: keepingFocus,
-            serverReportsLoginWindow: appleLoginPromptTracker.isLoginActive)
+            state: appleLoginPromptTracker.state,
+            visionDetected: appleLoginVisionDetected)
+        let focusEvents: [SessionInputEvent]
+        switch focusMethod {
+        case .current:
+            focusEvents = []
+        case .keyboard:
+            focusEvents = Self.lockScreenPasswordFocusInputEvents()
+        case .click:
+            // The click releases the left button on the wire. Keep the view in sync.
+            releaseViewHeldPointerButtons()
+            let focus = loginPasswordFocusPoint
+            focusEvents = Self.loginPasswordFocusInputEvents(x: focus.x, y: focus.y)
+        }
         logger.info(
             "Sending approved login password input: "
-                + "pressReturn=\(pressingReturn) focusField=\(focusesField)")
+                + "pressReturn=\(pressingReturn) focus=\(focusMethod.rawValue)")
         lastLoginPasswordDeliveryNanos = DispatchTime.now().uptimeNanoseconds
 
-        // The focus click releases the left button on the wire; a view that
-        // still showed it held would press again on its next move.
-        if focusesField {
-            releaseViewHeldPointerButtons()
-        }
-        let focus = loginPasswordFocusPoint
-        let focusEvents = focusesField
-            ? Self.loginPasswordFocusInputEvents(x: focus.x, y: focus.y)
-            : []
         let events = focusEvents
             + Self.loginPasswordInputEvents(
                 password: password,
@@ -1966,21 +1987,39 @@ public final class VNCSession {
         }
     }
 
-    /// The focus click and field clear suit the Login Window only. Elsewhere
-    /// a type-only send must keep the field the user chose, and its contents.
-    nonisolated static func loginPasswordFocusesField(
-        pressingReturn: Bool,
-        keepingFocus: Bool = false,
-        serverReportsLoginWindow: Bool
-    ) -> Bool {
-        serverReportsLoginWindow || (pressingReturn && !keepingFocus)
+    enum LoginPasswordFocus: String {
+        case current, keyboard, click
     }
 
-    /// Focus macOS Login Window before typing. Pointer events and the pause
-    /// share the ordered input queue with the password, so no key can overtake
-    /// the click that establishes the secure field's first responder. The
-    /// select-all + backspace empties the secure field first: anything an
-    /// earlier attempt left behind must be replaced, never appended to.
+    nonisolated static func loginPasswordFocus(
+        pressingReturn: Bool,
+        keepingFocus: Bool = false,
+        state: AppleRemoteSessionState?,
+        visionDetected: Bool = false
+    ) -> LoginPasswordFocus {
+        if let state {
+            if state.loginWindowLockScreenActive { return .keyboard }
+            if state.loginWindowActive { return .click }
+            // A virtual display can clear both flags while the Mac is still locked.
+            return .current
+        }
+        // Vision stays latched after unlock. Never use it to clear a field.
+        if visionDetected { return .current }
+        // Preserve the submit behavior for servers without login information.
+        return pressingReturn && !keepingFocus ? .click : .current
+    }
+
+    /// On the Mac lock screen the password field is near the bottom.
+    /// A center click takes focus away and can stall the following keystrokes.
+    /// Backspace wakes the field without inserting text or submitting it.
+    nonisolated static func lockScreenPasswordFocusInputEvents() -> [SessionInputEvent] {
+        [
+            .key(downFlag: true, keysym: KeyboardInputHandler.keysymBackspace),
+            .key(downFlag: false, keysym: KeyboardInputHandler.keysymBackspace),
+        ] + loginPasswordClearInputEvents()
+    }
+
+    /// Focus the Login Window before typing.
     nonisolated static func loginPasswordFocusInputEvents(
         x: UInt16,
         y: UInt16
@@ -1989,6 +2028,12 @@ public final class VNCSession {
             .pointer(buttonMask: 0, x: x, y: y),
             .pointer(buttonMask: 1, x: x, y: y),
             .pointer(buttonMask: 0, x: x, y: y),
+        ] + loginPasswordClearInputEvents()
+    }
+
+    /// Wait for focus, then replace any previous attempt instead of appending.
+    nonisolated private static func loginPasswordClearInputEvents() -> [SessionInputEvent] {
+        [
             .pause(nanoseconds: 150_000_000),
             .key(downFlag: true, keysym: KeyboardInputHandler.keysymSuperL),
             .key(downFlag: true, keysym: 0x61),
@@ -2458,7 +2503,7 @@ public final class VNCSession {
         guard requested != lastRequestedClientDisplaySize else { return }
 
         if isHighPerformanceMode {
-            restartAppleLoginVisionForDisplayTransition(
+            restartAppleLoginVision(
                 reason: "Match Client target changed")
         }
         lastRequestedClientDisplaySize = requested
@@ -3542,9 +3587,10 @@ public final class VNCSession {
             configuration.promptForLoginPasswordAtLoginWindow
         let passwordAvailable = canSendLoginPassword
         let shouldPrompt = appleLoginPromptTracker.update(
-            isLoginActive: state.requiresLogin,
+            state: state,
             promptEnabled: promptEnabled,
-            canSendPassword: passwordAvailable)
+            canSendPassword: passwordAvailable,
+            waitForFirstPicture: isMatchClientEnabled && preparedClientDisplaySize != nil)
         logger.debug(
             "Apple login state reached session: loginWindow="
                 + "\(state.loginWindowActive) "
@@ -3556,15 +3602,25 @@ public final class VNCSession {
             // Ordinary user locks deliberately arrive as false here. Preserve
             // a prompt established from the full-frame visual fallback.
             if !appleLoginVisionDetected {
+                // A virtual display can drop the lock flag before the UI
+                // consumes the offer. A static screen may never send another frame.
+                if loginPasswordPromptPending && isMatchClientEnabled {
+                    restartAppleLoginVision(
+                        reason: "lock flag cleared before prompt consumption",
+                        replayLatestFrame: true)
+                }
                 loginPasswordPromptPending = false
             }
         } else if shouldPrompt {
-            appleLoginVisionAttemptCount = Self.appleLoginVisionMaximumAttempts
-            appleLoginVisionRetryTask?.cancel()
-            appleLoginVisionRetryTask = nil
-            offerLoginPasswordPrompt(
-                source: "server entered Login Window state")
+            offerServerLoginPrompt()
         }
+    }
+
+    private func offerServerLoginPrompt() {
+        appleLoginVisionAttemptCount = Self.appleLoginVisionMaximumAttempts
+        appleLoginVisionRetryTask?.cancel()
+        appleLoginVisionRetryTask = nil
+        offerLoginPasswordPrompt(source: "server entered Login Window state")
     }
 
     private func resetAppleLoginPromptState(
@@ -3717,7 +3773,7 @@ public final class VNCSession {
                 appleLoginVisionHighPerformanceGeneration =
                     highPerformanceGeneration
                 if previousGeneration != nil {
-                    restartAppleLoginVisionForDisplayTransition(
+                    restartAppleLoginVision(
                         reason: "High Performance media generation changed")
                 }
             }
@@ -3725,6 +3781,10 @@ public final class VNCSession {
             guard case .pixelBuffer(let pixelBuffer) = frame,
                   isEligibleHighPerformanceLoginVisionFrame(pixelBuffer)
             else { return }
+        }
+
+        if appleLoginPromptTracker.notePicture() {
+            offerServerLoginPrompt()
         }
 
         appleLoginVisionLatestFrame = (
@@ -3806,7 +3866,13 @@ public final class VNCSession {
         }
     }
 
-    private func restartAppleLoginVisionForDisplayTransition(reason: String) {
+    private func restartAppleLoginVision(
+        reason: String,
+        replayLatestFrame: Bool = false
+    ) {
+        // Retire the previous display's frame even if a server login flag
+        // currently suppresses Vision. Only a flag change can reuse it.
+        if !replayLatestFrame { appleLoginVisionLatestFrame = nil }
         guard !appleLoginPromptTracker.isLoginActive,
               !appleLoginVisionDetected,
               !appleLoginVisionPromptOffered else { return }
@@ -3816,11 +3882,11 @@ public final class VNCSession {
         appleLoginVisionRetryTask = nil
         appleLoginVisionStabilityTask?.cancel()
         appleLoginVisionStabilityTask = nil
-        appleLoginVisionLatestFrame = nil
         appleLoginVisionAttemptCount = 0
         appleLoginVisionLastAttemptNanos = 0
         appleLoginVisionGeneration &+= 1
         logger.debug("Restarting Apple login Vision after \(reason)")
+        if replayLatestFrame { driveAppleLoginVisionFromLatestCandidate() }
     }
 
     private func startAppleLoginVision(

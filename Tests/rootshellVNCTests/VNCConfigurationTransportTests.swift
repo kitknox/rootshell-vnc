@@ -96,6 +96,7 @@ private actor SuccessfulRFBConnection: RFBConnection {
 
     private(set) var clipboardRequests: [Data] = []
     private(set) var keyAndClipboardBytes = Data()
+    private(set) var sentPointerInput = false
     private var sentFramebufferUpdateRequests = 0
     private var latestFramebufferUpdateRequest: Data?
     private let recordsFramebufferUpdateRequests: Bool
@@ -153,6 +154,7 @@ private actor SuccessfulRFBConnection: RFBConnection {
         } else if data.first == 4 {
             keyAndClipboardBytes.append(data)
         }
+        if data.first == 5 { sentPointerInput = true }
         if recordsFramebufferUpdateRequests, data.first == 3 {
             sentFramebufferUpdateRequests += 1
             latestFramebufferUpdateRequest = data
@@ -773,11 +775,120 @@ final class VNCConfigurationTransportTests: XCTestCase {
         XCTAssertTrue(prompted)
         XCTAssertTrue(session.consumeLoginPasswordPromptRequest())
         XCTAssertFalse(session.consumeLoginPasswordPromptRequest())
+        session.sendLoginPassword(pressingReturn: false)
+        await session.flushPendingInput()
+        let clicked = await connection.sentPointerInput
+        XCTAssertTrue(clicked, "A Login Window without the lock flag still needs the focus click")
         session.disconnect()
     }
 
     @MainActor
-    func testVisionReplaysFrameThatPrecedesAppleMetadata() async throws {
+    func testLockScreenPasswordUsesOnlyKeysInBothSizingModes() async throws {
+        try await checkLockScreenPassword(sizing: .remoteDisplay)
+        try await checkLockScreenPassword(sizing: .matchClient)
+    }
+
+    @MainActor
+    private func checkLockScreenPassword(sizing: VNCConfiguration.DisplaySizingMode) async throws {
+        let connection = SuccessfulRFBConnection(name: "apple-lock")
+        let session = VNCSession(configuration: VNCConfiguration(
+            videoQualityMode: .standard,
+            displaySizingMode: sizing,
+            promptForLoginPasswordAtLoginWindow: true,
+            reconnectionPolicy: VNCReconnectionPolicy(isEnabled: false, maximumAttempts: 0),
+            transportProvider: { _, _ in connection }))
+        defer { session.disconnect() }
+        session.updateRemoteDisplaySize(viewSize: CGSize(width: 1024, height: 768), displayScale: 2)
+        try await session.connect(credentials: VNCCredentials(
+            host: "apple.test", port: 5900, password: "x!x"))
+        let connected = await waitUntil { session.connectionState.isConnected }
+        XCTAssertTrue(connected)
+        // Use the curtain capability on the same announcement as a receipt
+        // so we can check deferral without waiting for a timeout.
+        await connection.enqueueServerBytes(
+            Self.appleLoginFramebufferUpdate(screenFlags: 0x08 | 0x02))
+        let announced = await waitUntil { session.supportsCurtainMode }
+        XCTAssertTrue(announced)
+        if sizing == .matchClient {
+            let target = try XCTUnwrap(session.preparedClientDisplaySize)
+            let commit = try XCTUnwrap(session.videoBandRenderer.onFrameCommitted)
+            func frame(width: Int) throws -> CVPixelBuffer {
+                var buffer: CVPixelBuffer?
+                CVPixelBufferCreate(nil, width, Int(target.pixelHeight), kCVPixelFormatType_32BGRA, nil, &buffer)
+                return try XCTUnwrap(buffer)
+            }
+            XCTAssertFalse(session.loginPasswordPromptPending)
+            try commit(frame(width: Int(target.pixelWidth) + 16), 1)
+            XCTAssertFalse(session.loginPasswordPromptPending, "A retired surface cannot release the prompt")
+            try commit(frame(width: Int(target.pixelWidth)), 2)
+        }
+        XCTAssertTrue(session.loginPasswordPromptPending)
+        XCTAssertTrue(session.consumeLoginPasswordPromptRequest())
+
+        typealias Key = KeyboardInputHandler
+        var expectedDowns: [UInt32] = []
+        for toolbar in [false, true] {
+            for submit in [false, true] {
+                session.sendLoginPassword(pressingReturn: submit, keepingFocus: toolbar)
+                await session.flushPendingInput()
+                expectedDowns += [
+                    Key.keysymBackspace, Key.keysymSuperL, 0x61, Key.keysymBackspace,
+                    0x78, 0x21, 0x78,
+                ]
+                if submit { expectedDowns.append(Key.keysymReturn) }
+                let sent = await connection.keyAndClipboardBytes
+                // Each RFB KeyEvent is eight bytes, with the keysym in network order.
+                let downs = stride(from: 0, to: sent.count, by: 8).compactMap { offset -> UInt32? in
+                    guard offset + 8 <= sent.count, sent[offset] == 4,
+                          sent[offset + 1] == 1 else { return nil }
+                    return sent[(offset + 4)..<(offset + 8)].reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
+                }
+                XCTAssertEqual(downs, expectedDowns)
+            }
+        }
+        let clicked = await connection.sentPointerInput
+        XCTAssertFalse(clicked)
+    }
+
+    @MainActor
+    func testMatchClientRechecksPictureWhenLockFlagClearsBeforePromptConsumption() async throws {
+        let connection = SuccessfulRFBConnection(name: "apple-lock-transition")
+        let session = VNCSession(configuration: VNCConfiguration(
+            videoQualityMode: .standard,
+            displaySizingMode: .matchClient,
+            promptForLoginPasswordAtLoginWindow: true,
+            reconnectionPolicy: VNCReconnectionPolicy(isEnabled: false, maximumAttempts: 0),
+            transportProvider: { _, _ in connection }))
+        defer { session.disconnect() }
+        session.updateRemoteDisplaySize(viewSize: CGSize(width: 1024, height: 768), displayScale: 2)
+        let analysis = LockedLoginVisionAnalysis()
+        analysis.setDetected(true)
+        session.appleLoginVisionAnalysisOverrideForTesting = { analysis.analyze() }
+        try await session.connect(credentials: VNCCredentials(
+            host: "apple.test", port: 5900, password: "x"))
+        let connected = await waitUntil { session.connectionState.isConnected }
+        XCTAssertTrue(connected)
+        XCTAssertNotNil(session.preparedClientDisplaySize)
+        await connection.enqueueServerBytes(Self.appleLoginFramebufferUpdate(screenFlags: 0x08 | 0x02))
+        let announced = await waitUntil { session.supportsCurtainMode }
+        XCTAssertTrue(announced)
+        XCTAssertFalse(session.loginPasswordPromptPending)
+        session.considerAppleLoginVisionImageForTesting(Self.visionTestImage())
+        XCTAssertTrue(session.loginPasswordPromptPending)
+        XCTAssertEqual(analysis.count, 0)
+
+        // The lock screen stays static. No second frame follows the flag change.
+        await connection.enqueueServerBytes(Self.appleLoginFramebufferUpdate(screenFlags: 0))
+        let confirmed = await waitUntil {
+            analysis.count > 0 && session.loginPasswordPromptPending
+        }
+        XCTAssertTrue(confirmed)
+        let sent = await connection.keyAndClipboardBytes
+        XCTAssertTrue(sent.isEmpty)
+    }
+
+    @MainActor
+    func testVisionReplaysEarlyFrameAndPreservesFocusOnSubmit() async throws {
         let connection = SuccessfulRFBConnection(name: "apple-vision-race")
         var configuration = VNCConfiguration(
             videoQualityMode: .standard,
@@ -822,6 +933,17 @@ final class VNCConfigurationTransportTests: XCTestCase {
             session.loginPasswordPromptPending
         }
         XCTAssertTrue(prompted)
+        XCTAssertTrue(session.consumeLoginPasswordPromptRequest())
+        session.sendLoginPassword()
+        await session.flushPendingInput()
+        let clicked = await connection.sentPointerInput
+        XCTAssertFalse(clicked)
+        var expected = Data()
+        for case .key(let down, let key) in VNCSession.loginPasswordInputEvents(password: "secret") {
+            expected.append(ClientMessage.keyEvent(downFlag: down, key: key).serialize())
+        }
+        let sent = await connection.keyAndClipboardBytes
+        XCTAssertEqual(sent, expected, "Vision alone must never clear the current field")
         session.disconnect()
     }
 

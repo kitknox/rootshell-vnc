@@ -3,6 +3,7 @@ import Foundation
 import CoreVideo
 @testable import rootshellVNC
 import RFBProtocol
+import RFBTransport
 @testable import RFBRendering
 
 final class AppleLoginScreenDetectorTests: XCTestCase {
@@ -1003,27 +1004,32 @@ final class VNCConfigurationTests: XCTestCase {
 }
 
 final class AppleLoginPromptTransitionTrackerTests: XCTestCase {
+    private let desktop = AppleRemoteSessionState(
+        loginWindowActive: false, loginWindowLockScreenActive: false)
+    private let login = AppleRemoteSessionState(
+        loginWindowActive: true, loginWindowLockScreenActive: false)
+
     func testPromptsOnlyWhenEnteringEnabledLoginState() {
         var tracker = AppleLoginPromptTransitionTracker()
 
         XCTAssertFalse(tracker.update(
-            isLoginActive: false,
+            state: desktop,
             promptEnabled: true,
             canSendPassword: true))
         XCTAssertTrue(tracker.update(
-            isLoginActive: true,
+            state: login,
             promptEnabled: true,
             canSendPassword: true))
         XCTAssertFalse(tracker.update(
-            isLoginActive: true,
+            state: login,
             promptEnabled: true,
             canSendPassword: true))
         XCTAssertFalse(tracker.update(
-            isLoginActive: false,
+            state: desktop,
             promptEnabled: true,
             canSendPassword: true))
         XCTAssertTrue(tracker.update(
-            isLoginActive: true,
+            state: login,
             promptEnabled: true,
             canSendPassword: true))
     }
@@ -1031,26 +1037,60 @@ final class AppleLoginPromptTransitionTrackerTests: XCTestCase {
     func testDisabledOrUnavailablePasswordSuppressesEntryPrompt() {
         var disabled = AppleLoginPromptTransitionTracker()
         XCTAssertFalse(disabled.update(
-            isLoginActive: true,
+            state: login,
             promptEnabled: false,
             canSendPassword: true))
 
         var missingPassword = AppleLoginPromptTransitionTracker()
         XCTAssertFalse(missingPassword.update(
-            isLoginActive: true,
+            state: login,
             promptEnabled: true,
             canSendPassword: false))
+    }
+
+    func testMatchClientOffersOnceWhenBothPictureAndLockHaveArrived() {
+        var tracker = AppleLoginPromptTransitionTracker()
+        func update(_ state: AppleRemoteSessionState) -> Bool {
+            tracker.update(state: state, promptEnabled: true, canSendPassword: true,
+                           waitForFirstPicture: true)
+        }
+        XCTAssertFalse(update(login))
+        XCTAssertFalse(update(login))
+        XCTAssertTrue(tracker.notePicture())
+        XCTAssertFalse(tracker.notePicture())
+        XCTAssertFalse(update(login))
+
+        tracker.reset()
+        XCTAssertFalse(tracker.notePicture())
+        XCTAssertTrue(update(login))
+
+        tracker.reset()
+        XCTAssertFalse(update(login))
+        XCTAssertFalse(update(desktop))
+        XCTAssertFalse(tracker.notePicture(), "Unlock before the picture cancels the offer")
+    }
+
+    func testLoginToLockUpdatesFocusStateWithoutAnotherPrompt() {
+        var tracker = AppleLoginPromptTransitionTracker()
+        let lock = AppleRemoteSessionState(
+            loginWindowActive: false, loginWindowLockScreenActive: true)
+        XCTAssertTrue(tracker.update(state: login, promptEnabled: true, canSendPassword: true))
+        XCTAssertFalse(tracker.update(state: lock, promptEnabled: true, canSendPassword: true))
+        XCTAssertEqual(tracker.state, lock)
+        tracker.reset()
+        XCTAssertNil(tracker.state)
+        XCTAssertFalse(tracker.isLoginActive)
     }
 
     func testResetAllowsAConnectedReplacementToPrompt() {
         var tracker = AppleLoginPromptTransitionTracker()
         XCTAssertTrue(tracker.update(
-            isLoginActive: true,
+            state: login,
             promptEnabled: true,
             canSendPassword: true))
         tracker.reset()
         XCTAssertTrue(tracker.update(
-            isLoginActive: true,
+            state: login,
             promptEnabled: true,
             canSendPassword: true))
     }

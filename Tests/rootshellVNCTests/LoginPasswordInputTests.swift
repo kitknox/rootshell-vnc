@@ -1,4 +1,5 @@
 import XCTest
+import RFBTransport
 @testable import rootshellVNC
 
 final class LoginPasswordInputTests: XCTestCase {
@@ -45,19 +46,41 @@ final class LoginPasswordInputTests: XCTestCase {
             .key(downFlag: true, keysym: KeyboardInputHandler.keysymReturn)))
     }
 
-    func testFocusClickOnlyForSubmitOrServerReportedLoginWindow() {
-        XCTAssertTrue(VNCSession.loginPasswordFocusesField(
-            pressingReturn: true, serverReportsLoginWindow: true))
-        XCTAssertTrue(VNCSession.loginPasswordFocusesField(
-            pressingReturn: true, serverReportsLoginWindow: false))
-        XCTAssertTrue(VNCSession.loginPasswordFocusesField(
-            pressingReturn: false, serverReportsLoginWindow: true))
-        XCTAssertFalse(VNCSession.loginPasswordFocusesField(
-            pressingReturn: false, serverReportsLoginWindow: false))
-        XCTAssertFalse(VNCSession.loginPasswordFocusesField(
-            pressingReturn: true, keepingFocus: true, serverReportsLoginWindow: false))
-        XCTAssertTrue(VNCSession.loginPasswordFocusesField(
-            pressingReturn: true, keepingFocus: true, serverReportsLoginWindow: true))
+    func testFocusFollowsLiveLoginStateForBothPromptAndToolbar() {
+        let login = AppleRemoteSessionState(loginWindowActive: true, loginWindowLockScreenActive: false)
+        let lock = AppleRemoteSessionState(loginWindowActive: false, loginWindowLockScreenActive: true)
+        let desktop = AppleRemoteSessionState(loginWindowActive: false, loginWindowLockScreenActive: false)
+        for submit in [false, true] {
+            for toolbar in [false, true] {
+                XCTAssertEqual(VNCSession.loginPasswordFocus(
+                    pressingReturn: submit, keepingFocus: toolbar, state: login), .click)
+                XCTAssertEqual(VNCSession.loginPasswordFocus(
+                    pressingReturn: submit, keepingFocus: toolbar, state: lock), .keyboard)
+                XCTAssertEqual(VNCSession.loginPasswordFocus(
+                    pressingReturn: submit, keepingFocus: toolbar, state: desktop), .current)
+                XCTAssertEqual(VNCSession.loginPasswordFocus(
+                    pressingReturn: submit, keepingFocus: toolbar, state: nil, visionDetected: true), .current)
+                XCTAssertEqual(VNCSession.loginPasswordFocus(
+                    pressingReturn: submit, keepingFocus: toolbar, state: nil),
+                    submit && !toolbar ? .click : .current)
+            }
+        }
+    }
+
+    func testLockScreenWakesAndClearsWithKeysAlone() {
+        typealias Key = KeyboardInputHandler
+        XCTAssertEqual(VNCSession.lockScreenPasswordFocusInputEvents(), [
+            .key(downFlag: true, keysym: Key.keysymBackspace),
+            .key(downFlag: false, keysym: Key.keysymBackspace),
+            .pause(nanoseconds: 150_000_000),
+            .key(downFlag: true, keysym: Key.keysymSuperL),
+            .key(downFlag: true, keysym: 0x61),
+            .key(downFlag: false, keysym: 0x61),
+            .key(downFlag: false, keysym: Key.keysymSuperL),
+            .key(downFlag: true, keysym: Key.keysymBackspace),
+            .key(downFlag: false, keysym: Key.keysymBackspace),
+            .pause(nanoseconds: 50_000_000),
+        ])
     }
 
     func testPasswordFocusClickClearsFieldBeforeTypingBarrier() {
