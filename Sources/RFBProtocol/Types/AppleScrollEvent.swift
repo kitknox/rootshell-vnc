@@ -59,8 +59,8 @@ public struct AppleScrollEvent: Sendable, Equatable {
     public let momentumPhase: MomentumPhase
     public let scrollCount: UInt32
     public let flags: Flags
-    public let x: UInt16
-    public let y: UInt16
+    public package(set) var x: UInt16
+    public package(set) var y: UInt16
 
     public init(
         deltaX: Int16 = 0,

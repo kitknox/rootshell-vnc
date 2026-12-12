@@ -13,6 +13,188 @@ final class TransportSessionScriptedTests: XCTestCase {
         .serverDisplayInfo, .raw,
     ]
 
+    func testNativeDisplaySelectionDoesNotConfirmHalfScaleOrRaceAnotherSelection() async throws {
+        try await checkDisplaySelectionDuringScaling(deferred: false)
+    }
+
+    func testDeferredMultiDisplayScalingValidatesAgainstNativeUnion() async throws {
+        try await checkDisplaySelectionDuringScaling(deferred: true)
+    }
+
+    private func checkDisplaySelectionDuringScaling(deferred: Bool) async throws {
+        let connection = ScriptedRFBConnection()
+        var script = ProtocolVersion.apple.wireBytes()
+        script.append(contentsOf: [1, SecurityType.none.rawValue, 0, 0, 0, 0])
+        script.append(Self.appleServerInitMessage(
+            width: deferred ? 0 : 5376, height: deferred ? 0 : 2234,
+            name: "Mac", flags: 0x52, serverCommands: [8]))
+        await connection.enqueueServerBytes(script)
+        let session = TransportSession(
+            host: "scaling.test", port: 5900, password: "",
+            preferredEncodings: Self.appleDCTEncodings,
+            streamResolution: .half, connection: connection)
+        try await session.connect()
+
+        func layout(_ divisor: UInt32) -> [AppleDisplayInfo] {
+            [
+                AppleDisplayInfo(displayIndex: 1, originX: 0, originY: 0,
+                                 width: 3456 / divisor, height: 2234 / divisor, flags: 1),
+                AppleDisplayInfo(displayIndex: 2, originX: Int32(3456 / divisor), originY: 0,
+                                 width: 1920 / divisor, height: 1080 / divisor, flags: 0)
+            ]
+        }
+        func announce(_ displays: [AppleDisplayInfo]) async -> UInt16? {
+            await connection.enqueueServerBytes(Self.framebufferUpdate([(
+                Self.rectangleHeader(x: 0, y: 0, width: 0, height: 0, encoding: 1105),
+                appleDisplayInfo2TestPayload(displays: displays)
+            )]))
+            return await Self.withTimeout(seconds: 2) {
+                for await event in session.events {
+                    if case .framebufferUpdate(let batch) = event {
+                        try? await session.finishFramebufferUpdate()
+                        return batch.last?.0.width ?? 0
+                    }
+                }
+                return 0
+            }
+        }
+        let nativeWidth = await announce(layout(1))
+        // Deferred layout recovery commits the union directly, without
+        // appending a selected-display resize to the first layout update.
+        XCTAssertEqual(nativeWidth, deferred ? 0 : 3456)
+        try await session.sendPointerEvent(buttonMask: 0, x: 100, y: 70)
+        let before = await connection.sentBytes()
+        XCTAssertEqual(before.suffix(6), MessageWriter.writePointerEvent(buttonMask: 0, x: 100, y: 70))
+        try await session.selectAppleDisplay(layout(1)[1])
+        let queued = await connection.sentBytes()
+        XCTAssertEqual(before, queued, "SetDisplay must wait for the scaling reply")
+        let halfWidth = await announce(layout(2))
+        XCTAssertEqual(halfWidth, 1728)
+        let switchCommand = Data([13, 0, 0, 0, 0, 0, 0, 2])
+        let sent = await Self.withTimeout(seconds: 2) {
+            while !Task.isCancelled {
+                if await connection.sentBytes().range(of: switchCommand) != nil { return true }
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+            return false
+        }
+        XCTAssertEqual(sent, true)
+        let switchedWidth = await announce(layout(2))
+        XCTAssertEqual(switchedWidth, 960)
+        try await session.sendPointerEvent(buttonMask: 0, x: 100, y: 70)
+        let after = await connection.sentBytes()
+        XCTAssertEqual(after.suffix(6), MessageWriter.writePointerEvent(buttonMask: 0, x: 200, y: 140))
+        await session.disconnect()
+    }
+
+    func testStandardServerScalingUsesStreamGeometryAndDesktopInput() async throws {
+        try await checkServerScaling(fullQuality: false)
+        try await checkServerScaling(fullQuality: true)
+    }
+
+    func testHalfScaleWaitsForDeferredServerInitGeometry() async throws {
+        try await checkServerScaling(fullQuality: false, initialSize: (0, 0))
+        try await checkServerScaling(fullQuality: true, initialSize: (0, 0))
+        try await checkServerScaling(fullQuality: false, initialSize: (3456, 0))
+        try await checkServerScaling(fullQuality: true, initialSize: (0, 2234))
+    }
+
+    private func checkServerScaling(
+        fullQuality: Bool, initialSize: (UInt16, UInt16) = (3456, 2234)
+    ) async throws {
+        let connection = ScriptedRFBConnection()
+        var script = ProtocolVersion.apple.wireBytes()
+        script.append(contentsOf: [1, SecurityType.none.rawValue, 0, 0, 0, 0])
+        script.append(Self.appleServerInitMessage(
+            width: initialSize.0, height: initialSize.1, name: "Mac", flags: 0x52,
+            serverCommands: [8, AppleScrollEvent.messageType]))
+        await connection.enqueueServerBytes(script)
+        let session = TransportSession(
+            host: "scaling.test", port: 5900, password: "",
+            preferredEncodings: fullQuality ? [.zlib, .unknown(1105), .desktopSize] : Self.appleDCTEncodings,
+            preferFullQualityVideo: fullQuality,
+            streamResolution: .half, connection: connection)
+        try await session.connect()
+        let scale = Data([8, 0, 0x3f, 0xe0, 0, 0, 0, 0, 0, 0])
+        let initial = await connection.sentBytes()
+        let deferred = initialSize.0 == 0 || initialSize.1 == 0
+        XCTAssertEqual(Self.occurrenceCount(of: scale, in: initial), deferred ? 0 : 1)
+
+        // The Mac sends DesktopSize in Full Quality and DisplayInfo2 in Adaptive.
+        func geometry(width: UInt16, height: UInt16) -> Data {
+            if fullQuality {
+                return Self.framebufferUpdate([(
+                    Self.rectangleHeader(x: 0, y: 0, width: width, height: height, encoding: -223),
+                    Data()
+                )])
+            }
+            let display = AppleDisplayInfo(
+                displayIndex: 1, originX: 0, originY: 0,
+                width: UInt32(width), height: UInt32(height), flags: 1)
+            return Self.framebufferUpdate([(
+                Self.rectangleHeader(x: 0, y: 0, width: 0, height: 0, encoding: 1105),
+                appleDisplayInfo2TestPayload(displays: [display])
+            )])
+        }
+
+        if deferred {
+            await connection.enqueueServerBytes(geometry(width: 3456, height: 2234))
+            let received = await Self.withTimeout(seconds: 2) {
+                for await event in session.events {
+                    if case .framebufferUpdate = event {
+                        try? await session.finishFramebufferUpdate()
+                        return true
+                    }
+                }
+                return false
+            }
+            XCTAssertEqual(received, true)
+            let requested = await connection.sentBytes()
+            XCTAssertEqual(Self.occurrenceCount(of: scale, in: requested), 1)
+            // Sending a request does not change input until the Mac answers.
+            try await session.sendPointerEvent(buttonMask: 0, x: 100, y: 70)
+            let beforeReply = await connection.sentBytes()
+            XCTAssertEqual(beforeReply.suffix(6), MessageWriter.writePointerEvent(
+                buttonMask: 0, x: 100, y: 70))
+        }
+
+        await connection.enqueueServerBytes(geometry(width: 1728, height: 1117))
+        let rects = await Self.withTimeout(seconds: 2) {
+            for await event in session.events {
+                if case .framebufferUpdate(let batch) = event {
+                    try? await session.finishFramebufferUpdate()
+                    return batch.map(\.0)
+                }
+            }
+            return []
+        }
+        XCTAssertEqual(rects?.last, FramebufferRect(
+            x: 0, y: 0, width: 1728, height: 1117, encoding: .desktopSize))
+        let sent = await connection.sentBytes()
+        XCTAssertEqual(Self.occurrenceCount(of: scale, in: sent), 1)
+        XCTAssertTrue(sent.suffix(10).elementsEqual(MessageWriter.writeFramebufferUpdateRequest(
+            incremental: false, x: 0, y: 0, width: 1728, height: 1117)))
+        try await session.sendInputEvents([
+            .pointer(buttonMask: 1, x: 1727, y: 1116),
+            .key(downFlag: true, key: 65),
+        ])
+        try await session.sendScrollEvent(AppleScrollEvent(pointDeltaY: 3, x: 100, y: 70))
+        try await session.sendGestureEvent(AppleGestureEvent(kind: .began, x: 100, y: 70))
+        try await session.sendMagnifyEvent(AppleMagnifyEvent(
+            magnification: 0.25, x: 100, y: 70, phase: .changed))
+        var expected = MessageWriter.writePointerEvent(buttonMask: 1, x: 3454, y: 2232)
+        expected.append(MessageWriter.writeKeyEvent(downFlag: true, key: 65))
+        expected.append(MessageWriter.writeAppleScrollEvent(
+            AppleScrollEvent(pointDeltaY: 3, x: 200, y: 140)))
+        expected.append(MessageWriter.writeAppleGestureEvent(
+            AppleGestureEvent(kind: .began, x: 200, y: 140)))
+        expected.append(MessageWriter.writeAppleMagnifyEvent(
+            AppleMagnifyEvent(magnification: 0.25, x: 200, y: 140, phase: .changed)))
+        let input = await connection.sentBytes()
+        XCTAssertEqual(input.dropFirst(sent.count), expected)
+        await session.disconnect()
+    }
+
     func testPasswordOnlyHighPerformanceSelectsConsoleBeforeMatchClientMedia() async throws {
         let encodings: [Encoding] = [
             .appleH264, .mediaStreamOffer, .serverDisplayInfo, .raw,

@@ -104,6 +104,7 @@ private actor SuccessfulRFBConnection: RFBConnection {
     init(
         name: String,
         version: ProtocolVersion = .v3_8,
+        supportsServerScaling: Bool = false,
         width: UInt16 = 1024,
         height: UInt16 = 768,
         recordsFramebufferUpdateRequests: Bool = false
@@ -114,7 +115,7 @@ private actor SuccessfulRFBConnection: RFBConnection {
         script.append(Self.serverInitMessage(
             width: width,
             height: height,
-            name: name))
+            name: name, supportsServerScaling: supportsServerScaling))
         self.serverBytes = script
         self.recordsFramebufferUpdateRequests =
             recordsFramebufferUpdateRequests
@@ -197,13 +198,18 @@ private actor SuccessfulRFBConnection: RFBConnection {
     private nonisolated static func serverInitMessage(
         width: UInt16,
         height: UInt16,
-        name: String
+        name: String, supportsServerScaling: Bool
     ) -> Data {
         var data = Data()
         data.append(contentsOf: [UInt8(width >> 8), UInt8(width & 0xff)])
         data.append(contentsOf: [UInt8(height >> 8), UInt8(height & 0xff)])
         data.append(PixelFormat.bgra8888.wireBytes())
-        let nameBytes = Data(name.utf8)
+        var nameBytes = Data()
+        if supportsServerScaling {
+            nameBytes = Data(count: AppleServerCapabilities.serverInitPrefixByteCount)
+            nameBytes[7] = 0x80 // command 8
+        }
+        nameBytes.append(Data(name.utf8))
         let length = UInt32(nameBytes.count)
         data.append(contentsOf: [
             UInt8((length >> 24) & 0xff),
@@ -318,6 +324,39 @@ final class VNCConfigurationTransportTests: XCTestCase {
     }
 
     private static let stubDatagramProvider: VNCDatagramProvider = { _, _, _ in -1 }
+
+    @MainActor
+    func testFullQualityDesktopSizeReplacesNativeDisplayRegionsAfterScaling() async throws {
+        let connection = SuccessfulRFBConnection(
+            name: "Mac", version: .apple, supportsServerScaling: true,
+            width: 3456, height: 2234)
+        let session = VNCSession(configuration: VNCConfiguration(
+            videoQualityMode: .fullQuality, streamResolution: .half,
+            displaySizingMode: .remoteDisplay, transportProvider: { _, _ in connection }))
+        defer { session.disconnect() }
+        try await session.connect(credentials: VNCCredentials(host: "mac.test", password: ""))
+
+        // Apple DisplayInfo2 v5 with one physical monitor and no scale yet.
+        var payload = Data(count: 78)
+        payload[1] = 76
+        payload[3] = 5
+        payload[21] = 1
+        payload[41] = 1
+        payload.replaceSubrange(54..<58, with: [0x08, 0xba, 0x0d, 0x80])
+        var update = Data([0, 0, 0, 1])
+        update.append(Self.rectangleHeader(x: 0, y: 0, width: 0, height: 0, encoding: 1105))
+        update.append(payload)
+        await connection.enqueueServerBytes(update)
+        let native = await waitUntil { session.remoteDisplayRegions.first?.width == 3456 }
+        XCTAssertTrue(native)
+
+        await connection.enqueueServerBytes(Self.desktopSizeFramebufferUpdate(width: 1728, height: 1117))
+        let resized = await waitUntil { session.framebufferWidth == 1728 }
+        XCTAssertTrue(resized)
+        XCTAssertEqual(session.remoteDisplayRegions, [CGRect(x: 0, y: 0, width: 1728, height: 1117)])
+        XCTAssertEqual(session.presentedFramebufferSize, CGSize(width: 1728, height: 1117))
+        XCTAssertEqual(session.presentedInputOrigin, .zero)
+    }
 
     func testHighPerformanceBandwidthDefaultsToFullAndCarriesThrough() {
         XCTAssertEqual(VNCConfiguration().highPerformanceBandwidth, .full)

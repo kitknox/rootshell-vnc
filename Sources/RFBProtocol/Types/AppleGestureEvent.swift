@@ -24,8 +24,8 @@ public struct AppleGestureEvent: Sendable, Equatable {
 
     public let kind: Kind
     public let sourceSubtype: SourceSubtype
-    public let x: UInt16
-    public let y: UInt16
+    public package(set) var x: UInt16
+    public package(set) var y: UInt16
 
     public init(
         kind: Kind,

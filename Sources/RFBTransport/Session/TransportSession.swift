@@ -800,6 +800,10 @@ public actor TransportSession {
     /// displays. Physical "All Displays" is one combined receiver; multiple
     /// independent receivers belong to this virtual-display path.
     private let requestsVirtualDisplays: Bool
+    private let requestedStreamResolution: AppleStreamResolution
+    private var streamScaling = AppleStreamScaling()
+    private var streamScalingConfigurationDeferred = false
+    private var streamScaleTimeout: Task<Void, Never>?
     /// HDR bit of each video stream in the server's latest message 1. The
     /// native viewer only adds the HDR capability option to a stream's video
     /// negotiator when its bit is present.
@@ -1009,6 +1013,7 @@ public actor TransportSession {
         targetFrameRate: Int = 60,
         displayCount: Int = 1,
         requestsVirtualDisplays: Bool = false,
+        streamResolution: AppleStreamResolution = .original,
         appleMediaTilesPerFrameOverride: UInt64? = nil,
         appleMediaBandwidthProfile: AppleMediaBandwidthProfile = .full,
         serverRendersCursor: Bool = false,
@@ -1083,6 +1088,7 @@ public actor TransportSession {
         self.requestedDisplayCount = min(2, max(1, displayCount))
         self.requestedFrameRate = max(1, min(120, targetFrameRate))
         self.requestsVirtualDisplays = requestsVirtualDisplays
+        self.requestedStreamResolution = streamResolution
         self.requestedAppleMediaStream = configuredEncodings.contains(.appleH264)
         self.appleDCTRequested = shouldUseAppleDCT
         self.appleClassicAutoUpdateRequested = shouldUseAppleClassicAutoUpdate
@@ -1307,6 +1313,8 @@ public actor TransportSession {
     /// Mac servers that take command 0x10 get the encrypted mouse event, which
     /// is also how the Mac learns which viewer owns a drag. Others get RFB's.
     private func pointerMessage(buttonMask: UInt8, x: UInt16, y: UInt16) -> Data {
+        let x = streamScaling.desktopCoordinate(x)
+        let y = streamScaling.desktopCoordinate(y)
         let wireButtonMask = Self.pointerButtonMaskForWire(
             buttonMask,
             serverVersion: stateMachine.negotiatedVersion)
@@ -1345,6 +1353,9 @@ public actor TransportSession {
     /// extension used by its media connection. Conventional servers retain
     /// ordinary RFB wheel-button events.
     public func sendScrollEvent(_ event: AppleScrollEvent) async throws {
+        var event = event
+        event.x = streamScaling.desktopCoordinate(event.x)
+        event.y = streamScaling.desktopCoordinate(event.y)
         if supportsApplePreciseInput {
             var payload = ClientMessage.appleScrollEvent(event).serialize()
             if event.momentumPhase == .none, event.scrollPhase != .none {
@@ -1394,6 +1405,9 @@ public actor TransportSession {
     /// media connections. Conventional RFB servers have no equivalent message;
     /// their wheel fallback remains unchanged.
     public func sendGestureEvent(_ event: AppleGestureEvent) async throws {
+        var event = event
+        event.x = streamScaling.desktopCoordinate(event.x)
+        event.y = streamScaling.desktopCoordinate(event.y)
         guard supportsApplePreciseInput else { return }
         try await sendClientPayload(
             ClientMessage.appleGestureEvent(event).serialize())
@@ -1401,6 +1415,9 @@ public actor TransportSession {
 
     /// Sends magnification and its lifecycle envelope in input order.
     public func sendMagnifyEvent(_ event: AppleMagnifyEvent) async throws {
+        var event = event
+        event.x = streamScaling.desktopCoordinate(event.x)
+        event.y = streamScaling.desktopCoordinate(event.y)
         guard AppleMagnifyEvent.isSupported(
             serverVersion: stateMachine.negotiatedVersion,
             capabilities: appleServerCapabilities
@@ -2025,6 +2042,7 @@ public actor TransportSession {
         // First: a key arriving during the display release must not let a
         // pending connect() succeed. The read loop stays up for that reply.
         disconnectRequested = true
+        streamScaleTimeout?.cancel()
         abandonStreamKeyNegotiation(throwing: CancellationError())
         await prepareVirtualDisplayRelease()
         // A second disconnect must not leave the first one waiting.
@@ -2433,6 +2451,14 @@ public actor TransportSession {
             }
         }
 
+        // SetServerScaling needs a native size to validate the reply against.
+        // A deferred ServerInit has no such size until a later update.
+        streamScalingConfigurationDeferred = usesDeferredAppleDisplayLayout
+        if streamScalingConfigurationDeferred {
+            streamScaling = AppleStreamScaling()
+        } else {
+            try await configureStreamScaling()
+        }
         let actions = stateMachine.handle(event: .receivedServerInit(serverInit))
         // Operational invites writes, so with encryption coming it is
         // published once that is settled, together with ServerInit.
@@ -2946,6 +2972,7 @@ public actor TransportSession {
     ) async {
         guard !isDisconnecting, !terminalDisconnectHandled else { return }
         terminalDisconnectHandled = true
+        streamScaleTimeout?.cancel()
         finishVirtualDisplayRelease(confirmed: false)
         abandonStreamKeyNegotiation(throwing: error)
         await logDisconnectSummary(error, origin: origin)
@@ -2976,6 +3003,7 @@ public actor TransportSession {
     }
 
     private func handleFramebufferUpdate() async throws {
+        let transferStart = DispatchTime.now().uptimeNanoseconds
         readingFramebufferUpdate = true
         defer { readingFramebufferUpdate = false }
         // padding(1) + numberOfRectangles(2) = 3 bytes
@@ -2988,6 +3016,7 @@ public actor TransportSession {
         var pendingResize: FramebufferRect?
         var classicAppleDisplayLayout: [AppleDisplayInfo] = []
         var completeAppleDisplayLayout: [AppleDisplayInfo]?
+        let previousLayout = knownAppleDisplayLayout
         var emittedLayoutEvent = false
 
         for _ in 0..<rectCount {
@@ -3341,6 +3370,13 @@ public actor TransportSession {
             }
         }
 
+        // Inspect only server replies, before folding in any local resize
+        // synthesized for SetDisplay or Match Client.
+        if streamScaling.pendingHalfSize != nil {
+            resolveStreamScale(
+                desktopResize: pendingResize, layout: &completeAppleDisplayLayout,
+                previousLayout: previousLayout)
+        }
         if let selectedDisplayResize = pendingSelectedDisplayResize {
             pendingSelectedDisplayResize = nil
             // A real DesktopSize in the same update is authoritative.
@@ -3447,6 +3483,14 @@ public actor TransportSession {
         }
         publishDeferredServerInit()
 
+        // DesktopSize and DisplayInfo2 both commit geometry above. Configure
+        // once, after the stream key takes effect and before the next request.
+        if streamScalingConfigurationDeferred, fbWidth > 0, fbHeight > 0,
+           appleDisplaySwitch == nil {
+            streamScalingConfigurationDeferred = false
+            try await configureStreamScaling()
+        }
+
         // Track in-flight credit BEFORE delivering to a direct off-MainActor
         // sink so a fast sink returning credit synchronously or immediately
         // on another queue can never underflow `unacknowledgedUpdates`.
@@ -3473,6 +3517,14 @@ public actor TransportSession {
             await adoptUnansweredAppleDisplaySwitch()
         }
         try await followPreferredAppleDisplayIfNeeded()
+        if streamScaling.resolution == .automatic,
+           pendingResize == nil, appleDisplaySwitch == nil,
+           rectsWithData.contains(where: { $0.0.encoding.isFramebufferContent }),
+           let request = streamScaling.observe(
+               bytes: updatePayloadBytes, started: transferStart, now: now) {
+            try await sendClientPayload(request)
+            armStreamScaleTimeout()
+        }
         if announcesStandardStreamEncryption {
             announcesStandardStreamEncryption = false
             continuation?.yield(.standardStreamEncrypted)
@@ -4431,6 +4483,90 @@ public actor TransportSession {
                 + "in place of \(fbWidth)x\(fbHeight)")
     }
 
+    // MARK: - Standard stream resolution
+
+    private func configureStreamScaling() async throws {
+        if let request = streamScaling.configure(
+            requestedStreamResolution, capabilities: appleServerCapabilities,
+            usesMedia: requestAppleMediaStream, virtual: requestsVirtualDisplays,
+            hasDisplayInfo: stateMachine.preferredEncodings.contains(.unknown(1105))) {
+            try await sendClientPayload(request)
+            armStreamScaleTimeout()
+        }
+    }
+
+    private func armStreamScaleTimeout() {
+        streamScaleTimeout?.cancel()
+        streamScaleTimeout = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(12))
+            await self?.streamScaleTimedOut()
+        }
+    }
+
+    private func streamScaleTimedOut() async {
+        guard !Task.isCancelled, !isDisconnecting, !terminalDisconnectHandled,
+              streamScaling.pendingHalfSize != nil else { return }
+        streamScaleTimeout = nil
+        streamScaling.cancelPending()
+        log.warning("No reply to server scaling request, keeping the confirmed scale")
+        try? await followPreferredAppleDisplayIfNeeded()
+    }
+
+    private func cancelStreamScale() {
+        streamScaleTimeout?.cancel()
+        streamScaleTimeout = nil
+        streamScaling.cancelPending()
+    }
+
+    private func resolveStreamScale(
+        desktopResize: FramebufferRect?, layout: inout [AppleDisplayInfo]?,
+        previousLayout: [AppleDisplayInfo]
+    ) {
+        let source = (fbWidth, fbHeight)
+        if let layout, !previousLayout.isEmpty,
+           Set(layout.map(\.displayIndex)) != Set(previousLayout.map(\.displayIndex)) {
+            cancelStreamScale()
+            return
+        }
+
+        if let resize = desktopResize {
+            // Full Quality can reply with DesktopSize and no DisplayInfo2.
+            let target = (resize.width, resize.height)
+            guard resize.encoding == .desktopSize,
+                  streamScaling.confirmLayout(from: source, to: target) else {
+                if target != source { cancelStreamScale() }
+                return
+            }
+            let displays = knownAppleDisplayLayout
+            let selected = !usesDeferredAppleDisplayLayout
+                && requestedDisplayCount == 1 && activeAppleDisplayID != nil
+                ? displays.filter { $0.displayIndex == activeAppleDisplayID } : displays
+            if let bounds = Self.displayBounds(selected), bounds == source {
+                knownAppleDisplayLayout = AppleStreamScaling.rescaledLayout(
+                    displays, from: source, to: target)
+                layout = knownAppleDisplayLayout
+            }
+        } else {
+            // ServerInit and deferred layout recovery both use the union
+            // until a selected display has its own framebuffer.
+            guard let layout, let union = Self.displayBounds(layout) else { return }
+            let selected = requestedDisplayCount == 1
+                ? layout.filter { $0.displayIndex == activeAppleDisplayID } : layout
+            guard let bounds = Self.displayBounds(selected) else { return }
+            let target = previousLayout.isEmpty || usesDeferredAppleDisplayLayout
+                ? union : bounds
+            guard streamScaling.confirmLayout(from: source, to: target) else {
+                if target != source { cancelStreamScale() }
+                return
+            }
+            pendingSelectedDisplayResize = FramebufferRect(
+                x: 0, y: 0, width: bounds.0, height: bounds.1, encoding: .desktopSize)
+        }
+        streamScaleTimeout?.cancel()
+        streamScaleTimeout = nil
+        fullFramebufferRequestPending = true
+    }
+
     // MARK: - Display selection
 
     /// Choose the physical display of a one-display Standard session. Call
@@ -4471,6 +4607,9 @@ public actor TransportSession {
     ) async throws -> Bool {
         guard canSwitchAppleDisplay(to: display) else { return false }
         preferredAppleDisplayID = display.displayIndex
+        // followPreferredAppleDisplayIfNeeded picks up the most recent choice
+        // with fresh dimensions after the scale settles or times out.
+        guard streamScaling.pendingHalfSize == nil else { return true }
         try await requestAppleDisplay(display)
         return true
     }
@@ -4637,6 +4776,7 @@ public actor TransportSession {
     ) async throws {
         guard followsSoleAppleDisplay, announcedDisplayCount > 1 else { return }
         followsSoleAppleDisplay = false
+        cancelStreamScale()
         log.info("The Mac now has \(announcedDisplayCount) displays")
         try await requestAppleDisplay(display)
     }
@@ -4646,7 +4786,7 @@ public actor TransportSession {
     /// the session picked another and that the Mac announces now. A switch
     /// whose display went away asks for the first display instead.
     private func followPreferredAppleDisplayIfNeeded() async throws {
-        guard appleDisplaySwitch == nil,
+        guard appleDisplaySwitch == nil, streamScaling.pendingHalfSize == nil,
               !followsSoleAppleDisplay,
               let activeID = activeAppleDisplayID else { return }
         if let preferredID = preferredAppleDisplayID,
@@ -4947,10 +5087,23 @@ public actor TransportSession {
             return
         }
 
-        let valid = deferredAppleDisplayLayoutByID.values.filter {
+        guard let (acceptedWidth, acceptedHeight) = Self.displayBounds(
+            Array(deferredAppleDisplayLayoutByID.values)) else { return }
+        try await acceptFramebufferResize(
+            width: acceptedWidth,
+            height: acceptedHeight)
+        stateMachine.acceptFramebufferGeometry(
+            width: acceptedWidth,
+            height: acceptedHeight)
+    }
+
+    private static func displayBounds(
+        _ displays: [AppleDisplayInfo]
+    ) -> (UInt16, UInt16)? {
+        let valid = displays.filter {
             $0.width > 0 && $0.height > 0
         }
-        guard let first = valid.first else { return }
+        guard let first = valid.first else { return nil }
         var minX = Int64(first.originX)
         var minY = Int64(first.originY)
         var maxX = minX + Int64(first.width)
@@ -4966,16 +5119,9 @@ public actor TransportSession {
         let width = maxX - minX
         let height = maxY - minY
         guard width > 0, height > 0,
-              width <= Int64(UInt16.max), height <= Int64(UInt16.max) else { return }
+              width <= Int64(UInt16.max), height <= Int64(UInt16.max) else { return nil }
 
-        let acceptedWidth = UInt16(width)
-        let acceptedHeight = UInt16(height)
-        try await acceptFramebufferResize(
-            width: acceptedWidth,
-            height: acceptedHeight)
-        stateMachine.acceptFramebufferGeometry(
-            width: acceptedWidth,
-            height: acceptedHeight)
+        return (UInt16(width), UInt16(height))
     }
 
     private func appleAutoFrameUpdateMessage(intervalMilliseconds: Int32) -> Data {

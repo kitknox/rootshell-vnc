@@ -177,6 +177,10 @@ public struct VNCConfiguration: Sendable {
     /// below the full profile's 20 Mbps floor, with a 6 Mbps ceiling.
     public var highPerformanceBandwidth: AppleMediaBandwidthProfile
 
+    /// Scales the image before transmission on capable Standard servers.
+    /// Match Client and High Performance always use their own geometry.
+    public var streamResolution: AppleStreamResolution
+
     /// Host-supplied factory for the connection carrying the RFB byte stream
     /// (an SSH direct-tcpip channel, a tssh tunnel, ...). `nil` uses a direct
     /// TCP connection.
@@ -402,6 +406,7 @@ public struct VNCConfiguration: Sendable {
     ///     `datagramProvider` is also given.
     ///   - datagramProvider: Optional UDP media path for the tunnel.
     ///   - highPerformanceBandwidth: The High Performance bitrate range.
+    ///   - streamResolution: Server-side scaling for Standard Remote Display sessions.
     ///   - displaySizingMode: `nil` picks Match Client for High Performance
     ///     and Remote Display otherwise.
     public init(
@@ -410,6 +415,7 @@ public struct VNCConfiguration: Sendable {
         enableHighPerformanceMode: Bool = true,
         videoQualityMode: VideoQualityMode = .adaptive,
         highPerformanceBandwidth: AppleMediaBandwidthProfile = .full,
+        streamResolution: AppleStreamResolution = .original,
         displaySizingMode: DisplaySizingMode? = nil,
         displayCount: Int = 1,
         displayMode: DisplayMode? = nil,
@@ -438,6 +444,7 @@ public struct VNCConfiguration: Sendable {
             : videoQualityMode
         self.videoQualityMode = videoQualityMode
         self.highPerformanceBandwidth = highPerformanceBandwidth
+        self.streamResolution = streamResolution
         self.transportProvider = transportProvider
         self.datagramProvider = datagramProvider
         let requestedDisplayMode = displayMode ?? (

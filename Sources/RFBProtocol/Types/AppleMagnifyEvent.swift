@@ -18,8 +18,8 @@ public struct AppleMagnifyEvent: Equatable, Sendable {
     }
 
     public let magnification: Double
-    public let x: UInt16
-    public let y: UInt16
+    public package(set) var x: UInt16
+    public package(set) var y: UInt16
     public let phase: Phase
 
     public init(magnification: Double, x: UInt16, y: UInt16, phase: Phase) {

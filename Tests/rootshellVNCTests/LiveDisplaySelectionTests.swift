@@ -445,7 +445,7 @@ final class LiveDisplaySelectionTests: XCTestCase {
 
     /// Standard mode negotiates BGRA8888. Ignore the alpha byte so a fully
     /// opaque black framebuffer does not count as rendered desktop content.
-    private static func containsNonBlackPixel(_ image: CGImage) -> Bool {
+    static func containsNonBlackPixel(_ image: CGImage) -> Bool {
         guard image.bitsPerPixel == 32,
               let providerData = image.dataProvider?.data,
               let bytes = CFDataGetBytePtr(providerData) else { return false }

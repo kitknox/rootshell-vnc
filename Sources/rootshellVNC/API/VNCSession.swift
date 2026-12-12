@@ -3342,6 +3342,7 @@ public final class VNCSession {
                     + "-> \(newWidth)x\(newHeight)")
             framebufferWidth = newWidth
             framebufferHeight = newHeight
+            standardFramebufferRenderer.setCropRegion(presentedFramebufferRegion)
         }
         syncStandardPipelineConfiguration()
         return geometryChanged
@@ -4248,6 +4249,7 @@ public final class VNCSession {
             displayCount: configuration.displayCount,
             requestsVirtualDisplays:
                 configuration.displaySizingMode == .matchClient,
+            streamResolution: configuration.streamResolution,
             appleMediaTilesPerFrameOverride:
                 appleMediaTilesPerFrameOverride,
             appleMediaBandwidthProfile: configuration.highPerformanceBandwidth,

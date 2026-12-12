@@ -56,6 +56,15 @@ public enum MessageWriter: Sendable {
         return data
     }
 
+    /// Apple SetServerScaling (3.889). The scale is a big-endian IEEE 754
+    /// double after the command byte and one reserved byte.
+    public static func writeAppleServerScaling(halfSize: Bool) -> Data {
+        var data = Data(count: 10)
+        data[0] = AppleServerCapabilities.serverScalingCommand
+        writeUInt64((halfSize ? 0.5 : 1.0).bitPattern, into: &data, at: 2)
+        return data
+    }
+
     /// Serialize a KeyEvent message (type 4).
     ///
     /// Wire layout: [4] [down-flag] [padding×2] [key UInt32] = 8 bytes.

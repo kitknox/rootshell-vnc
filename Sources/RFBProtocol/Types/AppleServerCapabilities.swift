@@ -14,6 +14,8 @@ public struct AppleServerCapabilities: Sendable, Equatable {
     /// pointer wheel-button events instead.
     public static let preciseScrollCommand = AppleScrollEvent.messageType
 
+    public static let serverScalingCommand: UInt8 = 0x08
+
     /// Virtual-display configuration command used by Dynamic Resolution.
     public static let displayConfigurationCommand =
         AppleDisplayConfiguration.messageType
