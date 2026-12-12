@@ -289,6 +289,10 @@ public struct VNCConfiguration: Sendable {
     /// instead of creating an audio player.
     public var enableRemoteAudio: Bool
 
+    /// Optional host audio-session policy. Called on the player's queue at
+    /// first playback. The returned closure releases this player's use.
+    public var acquireAudioSession: (@Sendable () throws -> @Sendable () -> Void)?
+
     /// Hold video back to stay in sync with remote audio, for watching video.
     /// Off, video shows as soon as it decodes and audio trails slightly.
     public var syncVideoToRemoteAudio: Bool

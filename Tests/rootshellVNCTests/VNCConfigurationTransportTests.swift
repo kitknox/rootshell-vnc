@@ -1,5 +1,7 @@
 import XCTest
 import CoreGraphics
+import CoreImage
+import CoreVideo
 import RFBProtocol
 @testable import RFBTransport
 @testable import rootshellVNC
@@ -1048,6 +1050,109 @@ final class VNCConfigurationTransportTests: XCTestCase {
         XCTAssertEqual(recorder.recorded.map(\.port), [5901, 5901])
 
         session.disconnect()
+    }
+
+    @MainActor
+    func testStandardPictureInPictureKeepsDecodingDuringPresentationSuspension() async throws {
+        let connection = SuccessfulRFBConnection(name: "PiP", width: 16, height: 8)
+        var configuration = VNCConfiguration(videoQualityMode: .standard)
+        configuration.transportProvider = { _, _ in connection }
+        let session = VNCSession(configuration: configuration)
+        try await session.connect(credentials: VNCCredentials(host: "pip.test", port: 5900, password: ""))
+        defer { session.disconnect() }
+        await connection.enqueueServerBytes(Self.rawFramebufferUpdate(
+            x: 0, y: 0, width: 16, height: 8, byte: 0))
+        let ready = await waitUntil { session.isPresentingPicture }
+        XCTAssertTrue(ready)
+        let inline = try XCTUnwrap(session.currentImage)
+        session.suspendsDisplayPresentation = true
+        let disabled = await session.nextPictureInPictureImage()
+        XCTAssertNil(disabled)
+        session.isPictureInPictureActive = true
+        let first = await session.nextPictureInPictureImage()
+        XCTAssertEqual(try redComponent(first, x: 1, y: 1), 0)
+        let unchanged = await session.nextPictureInPictureImage()
+        XCTAssertNil(unchanged)
+
+        await connection.enqueueServerBytes(Self.rawFramebufferUpdate(
+            x: 0, y: 0, width: 8, height: 8, byte: 255))
+        var updated: CIImage?
+        for _ in 0..<100 {
+            updated = await session.nextPictureInPictureImage()
+            if updated != nil { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(try redComponent(updated, x: 1, y: 1), 255)
+        XCTAssertEqual(try redComponent(updated, x: 12, y: 1), 0)
+        XCTAssertTrue(session.currentImage === inline)
+
+        // A display selection alone must refresh a static desktop, and the
+        // unselected monitor must never appear in the preview.
+        let left = AppleDisplayInfo(
+            displayIndex: 1, originX: 0, originY: 0, width: 8, height: 8, flags: 0)
+        let right = AppleDisplayInfo(
+            displayIndex: 2, originX: 8, originY: 0, width: 8, height: 8, flags: 0)
+        await session.updateRemoteDisplayRegions([right, left])
+        let selected = await session.nextPictureInPictureImage()
+        XCTAssertEqual(selected?.extent.size, CGSize(width: 8, height: 8))
+        XCTAssertEqual(try redComponent(selected, x: 1, y: 1), 0)
+        await session.updateRemoteDisplayRegions([left, right])
+        let switched = await session.nextPictureInPictureImage()
+        XCTAssertEqual(switched?.extent.size, CGSize(width: 8, height: 8))
+        XCTAssertEqual(try redComponent(switched, x: 1, y: 1), 255)
+
+        session.isPictureInPictureActive = false
+        session.reconcileDisplayPresentation()
+        let resumed = await waitUntil { session.currentImage !== inline }
+        XCTAssertTrue(resumed)
+        XCTAssertTrue(session.connectionState.isConnected)
+    }
+
+    @MainActor
+    func testHighPerformancePictureInPictureStitchesChangedBandsWithoutInlineCommits() async throws {
+        let session = VNCSession(configuration: VNCConfiguration(videoQualityMode: .adaptive))
+        session.isHighPerformanceMode = true
+        session.connectionState = .connected
+        let renderer = session.videoBandRenderer
+        renderer.setScreenSize(width: 16, height: 8)
+        func band(_ color: CIColor) throws -> CVPixelBuffer {
+            var buffer: CVPixelBuffer?
+            CVPixelBufferCreate(nil, 16, 4, kCVPixelFormatType_32BGRA, nil, &buffer)
+            let pixels = try XCTUnwrap(buffer)
+            CIContext().render(CIImage(color: color).cropped(to: CGRect(x: 0, y: 0, width: 16, height: 4)),
+                               to: pixels)
+            return pixels
+        }
+        renderer.setBands([1: try band(.black), 2: try band(.white)])
+        let commits = renderer.frameCommitCount
+        session.suspendsDisplayPresentation = true
+        session.isPictureInPictureActive = true
+        let initial = await session.nextPictureInPictureImage()
+        XCTAssertEqual(try redComponent(initial, x: 1, y: 6), 0)
+        XCTAssertEqual(try redComponent(initial, x: 1, y: 1), 255)
+        renderer.setBands([1: try band(.white)])
+        let changed = await session.nextPictureInPictureImage()
+        XCTAssertEqual(try redComponent(changed, x: 1, y: 6), 255)
+        XCTAssertEqual(try redComponent(changed, x: 1, y: 1), 255)
+        let unchanged = await session.nextPictureInPictureImage()
+        XCTAssertNil(unchanged)
+        XCTAssertEqual(renderer.frameCommitCount, commits)
+        session.isPictureInPictureActive = false
+        session.isPictureInPictureActive = true
+        let restarted = await session.nextPictureInPictureImage()
+        XCTAssertNotNil(restarted, "Restarting on a static screen needs an initial frame")
+        session.isPictureInPictureActive = false
+        session.reconcileDisplayPresentation()
+        XCTAssertEqual(renderer.frameCommitCount, commits + 1)
+    }
+
+    private func redComponent(_ image: CIImage?, x: Int, y: Int) throws -> UInt8 {
+        let frame = try XCTUnwrap(image)
+        var pixel = [UInt8](repeating: 0, count: 4)
+        CIContext(options: [.useSoftwareRenderer: true]).render(
+            frame, toBitmap: &pixel, rowBytes: 4, bounds: CGRect(x: x, y: y, width: 1, height: 1),
+            format: .RGBA8, colorSpace: CGColorSpaceCreateDeviceRGB())
+        return pixel[0]
     }
 
     @MainActor

@@ -86,7 +86,10 @@ public final class AppleRemoteAudioPlayer: @unchecked Sendable {
     private var detectedLossCount: UInt64 = 0
     private var underrunCount: UInt64 = 0
     private var isRunning = false
+    private var playbackSuspended = false
     private var hasActivatedAudioSession = false
+    private let acquireAudioSession: (@Sendable () throws -> @Sendable () -> Void)?
+    private var releaseAudioSession: (@Sendable () -> Void)?
 
     /// Backoff for audio-session activation.
     ///
@@ -94,9 +97,6 @@ public final class AppleRemoteAudioPlayer: @unchecked Sendable {
     /// remote-audio RTP packet. When it fails the flag above stays false, so
     /// without a backoff every subsequent packet retried it: one capture
     /// logged 1375 activation failures, in bursts at roughly 100 Hz.
-    /// Activation also legitimately fails for as long as the app is
-    /// backgrounded (the host declares no `audio` background mode), which is
-    /// exactly when the retries are both loudest and most pointless.
     private var nextAudioSessionAttemptNanos: UInt64 = 0
     private var audioSessionFailureCount: UInt64 = 0
     private static let audioSessionRetryFloorNanos: UInt64 = 250_000_000
@@ -115,9 +115,11 @@ public final class AppleRemoteAudioPlayer: @unchecked Sendable {
     }
 
     public init(
+        acquireAudioSession: (@Sendable () throws -> @Sendable () -> Void)? = nil,
         playbackTimingSink:
             (@Sendable (AppleRemoteAudioPlaybackTiming) -> Void)? = nil
     ) throws {
+        self.acquireAudioSession = acquireAudioSession
         self.playbackTimingSink = playbackTimingSink
         var asbd = AudioStreamBasicDescription(
             mSampleRate: Double(AppleRemoteAudioRTPDepacketizer.sampleRate),
@@ -161,6 +163,7 @@ public final class AppleRemoteAudioPlayer: @unchecked Sendable {
     }
 
     deinit {
+        releaseAudioSession?()
         if let automaticFlushObserver {
             NotificationCenter.default.removeObserver(automaticFlushObserver)
         }
@@ -172,6 +175,19 @@ public final class AppleRemoteAudioPlayer: @unchecked Sendable {
         guard Self.canHandleRTPPacket(data) else { return }
         queue.async { [weak self] in
             self?.processRTPPacket(data)
+        }
+    }
+
+    /// The audio background mode needed by PiP must not keep playing other
+    /// sessions. Leave activation of the shared audio session to its owner.
+    package func setPlaybackSuspended(_ suspended: Bool) {
+        queue.async { [weak self] in
+            guard let self, playbackSuspended != suspended else { return }
+            playbackSuspended = suspended
+            if suspended {
+                resetPlaybackState(flushRenderer: true)
+                deactivateAudioSessionIfNeeded()
+            }
         }
     }
 
@@ -233,6 +249,7 @@ public final class AppleRemoteAudioPlayer: @unchecked Sendable {
     }
 
     private func processRTPPacket(_ data: Data) {
+        guard !playbackSuspended else { return }
         do {
             let packet = try AppleRemoteAudioRTPDepacketizer.parse(data)
             if !hasLoggedFirstPacket {
@@ -666,14 +683,19 @@ public final class AppleRemoteAudioPlayer: @unchecked Sendable {
 
     private func activateAudioSessionIfNeeded() {
         guard !hasActivatedAudioSession else { return }
-        #if os(iOS)
         let now = DispatchTime.now().uptimeNanoseconds
         guard now >= nextAudioSessionAttemptNanos else { return }
 
         do {
-            let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
-            try session.setActive(true)
+            if let acquireAudioSession {
+                releaseAudioSession = try acquireAudioSession()
+            } else {
+                #if os(iOS)
+                let session = AVAudioSession.sharedInstance()
+                try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+                try session.setActive(true)
+                #endif
+            }
             hasActivatedAudioSession = true
             if audioSessionFailureCount > 0 {
                 let failures = audioSessionFailureCount
@@ -700,9 +722,6 @@ public final class AppleRemoteAudioPlayer: @unchecked Sendable {
                         + "(attempt \(failures)): \(error.localizedDescription)")
             }
         }
-        #else
-        hasActivatedAudioSession = true
-        #endif
     }
 
     private func deactivateAudioSessionIfNeeded() {
@@ -714,6 +733,12 @@ public final class AppleRemoteAudioPlayer: @unchecked Sendable {
         audioSessionFailureCount = 0
 
         guard hasActivatedAudioSession else { return }
+        hasActivatedAudioSession = false
+        if let releaseAudioSession {
+            self.releaseAudioSession = nil
+            releaseAudioSession()
+            return
+        }
         #if os(iOS)
         do {
             try AVAudioSession.sharedInstance().setActive(
@@ -723,6 +748,5 @@ public final class AppleRemoteAudioPlayer: @unchecked Sendable {
             log.warning("Could not deactivate the audio output session: \(error.localizedDescription)")
         }
         #endif
-        hasActivatedAudioSession = false
     }
 }

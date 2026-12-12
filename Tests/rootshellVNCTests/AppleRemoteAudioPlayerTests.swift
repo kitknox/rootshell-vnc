@@ -1,5 +1,6 @@
 import XCTest
 import Foundation
+import os
 @testable import RFBRendering
 
 /// Timing regression tests for the remote-audio playback path. These drive the
@@ -47,6 +48,37 @@ final class AppleRemoteAudioPlayerTests: XCTestCase {
             sendBurst(7, to: player)
             usleep(63_000)
         }
+    }
+
+    func testHostAudioSessionIsAcquiredForPlaybackAndReleasedOncePerUse() throws {
+        let events = OSAllocatedUnfairLock(initialState: [String]())
+        let player = try AppleRemoteAudioPlayer(acquireAudioSession: {
+            events.withLock { $0.append("acquire") }
+            return { events.withLock { $0.append("release") } }
+        })
+        XCTAssertTrue(events.withLock { $0.isEmpty })
+        sendBurst(16, to: player)
+        player.setPlaybackSuspended(true)
+        sendBurst(16, to: player)
+        player.setPlaybackSuspended(false)
+        sendBurst(16, to: player)
+        player.stop()
+        player.stop()
+        _ = player.diagnosticsSnapshot()
+        XCTAssertEqual(events.withLock { $0 }, ["acquire", "release", "acquire", "release"])
+    }
+
+    func testBackgroundAudioSuspensionDropsPacketsUntilResumed() throws {
+        let player = try AppleRemoteAudioPlayer()
+        defer { player.stop() }
+        player.setPlaybackSuspended(true)
+        sendBurst(16, to: player)
+        XCTAssertFalse(player.diagnosticsSnapshot().isRunning)
+        player.setPlaybackSuspended(false)
+        sendBurst(16, to: player)
+        XCTAssertTrue(player.diagnosticsSnapshot().isRunning)
+        player.setPlaybackSuspended(true)
+        XCTAssertFalse(player.diagnosticsSnapshot().isRunning)
     }
 
     /// A media renegotiation calls reset() mid-stream. The restarted timeline

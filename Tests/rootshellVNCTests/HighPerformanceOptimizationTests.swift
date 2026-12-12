@@ -353,6 +353,34 @@ final class HighPerformanceOptimizationTests: XCTestCase {
             "1-tile zero-copy passthrough must not initialize Metal pipelines")
     }
 
+    @MainActor
+    func testPictureInPictureUsesNativeHEVCBandsWhilePresentationIsProhibited() async throws {
+        let previous = VNCPresentationPolicy.isPresentationProhibited
+        VNCPresentationPolicy.isPresentationProhibited = { true }
+        defer { VNCPresentationPolicy.isPresentationProhibited = previous }
+
+        let session = VNCSession(configuration: VNCConfiguration(videoQualityMode: .adaptive))
+        session.isHighPerformanceMode = true
+        session.connectionState = .connected
+        session.isPictureInPictureActive = true
+        session.videoBandRenderer.setScreenSize(width: 32, height: 28)
+        let context = CIContext(options: [.useSoftwareRenderer: true])
+        for format in [kCVPixelFormatType_444YpCbCr8BiPlanarFullRange,
+                       kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange] {
+            let top = try makeBiPlanarYCbCr(width: 32, height: 16, format: format, luma: 220, cb: 128, cr: 128)
+            let bottom = try makeBiPlanarYCbCr(width: 32, height: 16, format: format, luma: 30, cb: 128, cr: 128)
+            session.videoBandRenderer.setBands([2: bottom, 1: top])
+            let frame = await session.nextPictureInPictureImage()
+            let image = try XCTUnwrap(frame)
+            XCTAssertEqual(image.extent.size, CGSize(width: 32, height: 28))
+            let pixels = try makeIOSurfaceBGRA(width: 32, height: 28) { _, _ in (0, 0, 0, 0) }
+            context.render(image, to: pixels)
+            XCTAssertGreaterThan(try readBGRAPixel(pixels, x: 8, y: 8).r, 180)
+            XCTAssertLessThan(try readBGRAPixel(pixels, x: 8, y: 24).r, 80)
+            XCTAssertNil(session.videoBandRenderer.latestComposedFrame)
+        }
+    }
+
     func testMetalCompositorMatchesCoreImageForBiPlanarYCbCrFormats() throws {
         let compositor = VideoBandCompositor()
         guard compositor.isMetalAvailable else {

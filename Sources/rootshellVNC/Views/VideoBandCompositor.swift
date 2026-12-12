@@ -1019,7 +1019,7 @@ final class VideoBandCompositor: @unchecked Sendable {
     }
 
     /// The bands stacked top to bottom over black, each cropped to the frame.
-    private static func stackedImage(
+    static func stackedImage(
         of sortedBands: [(key: UInt32, value: CVPixelBuffer)],
         width: Int,
         height: Int,

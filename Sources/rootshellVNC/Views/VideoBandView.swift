@@ -87,6 +87,23 @@ public final class VideoBandLayerRenderer {
     /// never treat the base address as packed BGRA.
     public var latestComposedFrame: CVPixelBuffer? { displayedBuffer }
 
+    /// Changes even when the inline renderer is suspended. PiP can scale
+    /// this lazy image directly to its small output without a full-size
+    /// Metal pass or a commit to the app's display layer.
+    private(set) var pictureRevision: UInt64 = 0
+
+    var pictureInPictureImage: CIImage? {
+        guard !bandBuffers.isEmpty, screenWidth > 0, screenHeight > 0 else { return nil }
+        if !hasPendingSuspendedBands, let displayedBuffer {
+            return CIImage(cvPixelBuffer: displayedBuffer)
+        }
+        return VideoBandCompositor.stackedImage(
+            of: bandBuffers.sorted { $0.key < $1.key },
+            width: Int(screenWidth), height: Int(screenHeight),
+            centered: centersSinglePicture && bandBuffers.count == 1,
+            imageOptions: [:])
+    }
+
     var renderedBandCount: Int { bandBuffers.count }
 
     var renderedBandDimensions: [(width: Int, height: Int)] {
@@ -215,6 +232,7 @@ public final class VideoBandLayerRenderer {
             return
         }
         guard !buffers.isEmpty else { return }
+        pictureRevision &+= 1
         let prohibited = VNCPresentationPolicy.isPresentationProhibited()
         if isPresentationSuspended || prohibited {
             setLockedPresentationSuspended(true)

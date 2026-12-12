@@ -67,6 +67,7 @@ final class StandardFramebufferPipeline: @unchecked Sendable {
     // Accessed exclusively on `queue`.
     private var initialFrameTracker = StandardInitialFramePresentationTracker()
     private var hasPresentablePixels = false
+    private var pictureRevision: UInt64 = 0
     private var lastPublishAnchorNanos: UInt64 = 0
     private var lastSlowRenderDiagnosticNanos: UInt64 = 0
     private var trailingWorkItem: DispatchWorkItem?
@@ -224,6 +225,24 @@ final class StandardFramebufferPipeline: @unchecked Sendable {
                 generation: gen,
                 renderer: renderer,
                 transport: transport)
+        }
+    }
+
+    /// Sample between complete decode batches, including while inline
+    /// presentation is suspended. A static desktop needs no further copies.
+    func pictureInPictureSnapshot(
+        renderer: FramebufferRenderer, after revision: UInt64?
+    ) async -> (CGImage, UInt64)? {
+        await withCheckedContinuation { continuation in
+            queue.async { [self] in
+                guard hasPresentablePixels, !initialFrameTracker.suppressesPresentation,
+                      pictureRevision != revision,
+                      let image = renderer.snapshot() else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                continuation.resume(returning: (image, pictureRevision))
+            }
         }
     }
 
@@ -496,6 +515,7 @@ final class StandardFramebufferPipeline: @unchecked Sendable {
             displayRegions: regions)
         if carriesPixels && initialAllowed {
             hasPresentablePixels = true
+            pictureRevision &+= 1
         }
 
         let slowDiagnostic = slowRenderDiagnosticIfNeeded(
@@ -614,6 +634,7 @@ final class StandardFramebufferPipeline: @unchecked Sendable {
             displayRegions: regions)
         if carriesPixels && initialAllowed {
             hasPresentablePixels = true
+            pictureRevision &+= 1
         }
 
         let slowDiagnostic = slowRenderDiagnosticIfNeeded(

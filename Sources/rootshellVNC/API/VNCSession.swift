@@ -1052,6 +1052,76 @@ public final class VNCSession {
         }
     }
 
+    /// The host sets this only for a running system Picture in Picture
+    /// window. The inline renderers retain their normal suspension policy.
+    @ObservationIgnored
+    public var isPictureInPictureActive = false {
+        didSet {
+            guard oldValue != isPictureInPictureActive else { return }
+            lastPictureInPictureFrame = nil
+            #if canImport(UIKit) && !targetEnvironment(macCatalyst)
+            // PiP can start after didEnterBackground, or close without
+            // foregrounding the app. Re-evaluate the pending display exit.
+            if mediaWasBackgrounded {
+                updateBackgroundAudio()
+                scheduleBackgroundVirtualDisplayExit()
+            }
+            #endif
+        }
+    }
+
+    private enum PictureRevision: Equatable {
+        case standard(UInt64, CGRect?)
+        case video(UInt64, UInt64, [CGRect])
+    }
+
+    @ObservationIgnored
+    private var lastPictureInPictureFrame: PictureRevision?
+
+    /// Pull at the preview's cadence. Nil means no new complete picture.
+    /// The result is independent of the app's layers and normal snapshots.
+    public func nextPictureInPictureImage() async -> CIImage? {
+        guard isPictureInPictureActive, connectionState.isConnected else { return nil }
+        if isHighPerformanceMode {
+            let regions = presentedVideoDisplayRegions
+            let revision = PictureRevision.video(
+                videoBandRenderer.pictureRevision,
+                secondaryVideoBandRenderer.pictureRevision, regions)
+            guard revision != lastPictureInPictureFrame,
+                  let primary = videoBandRenderer.pictureInPictureImage else { return nil }
+            if regions.count == 1 {
+                lastPictureInPictureFrame = revision
+                return primary
+            }
+            guard regions.count == 2,
+                  let secondary = secondaryVideoBandRenderer.pictureInPictureImage else { return nil }
+            let canvas = regions[0].union(regions[1])
+            var picture = CIImage(color: .black).cropped(to: CGRect(origin: .zero, size: canvas.size))
+            for (image, region) in zip([primary, secondary], regions) {
+                let placed = image.transformed(by: CGAffineTransform(
+                    translationX: region.minX - canvas.minX, y: canvas.maxY - region.maxY)
+                    .scaledBy(x: region.width / image.extent.width, y: region.height / image.extent.height))
+                picture = placed.composited(over: picture)
+            }
+            lastPictureInPictureFrame = revision
+            return picture
+        }
+
+        guard let renderer else { return nil }
+        let region = presentedFramebufferRegion
+        var previous: UInt64?
+        if case .standard(let revision, region)? = lastPictureInPictureFrame {
+            previous = revision
+        }
+        guard let (image, revision) = await standardPipeline.pictureInPictureSnapshot(
+            renderer: renderer, after: previous),
+            self.renderer === renderer, isPictureInPictureActive, connectionState.isConnected,
+            !isHighPerformanceMode, presentedFramebufferRegion == region, !Task.isCancelled
+        else { return nil }
+        lastPictureInPictureFrame = .standard(revision, region)
+        return CIImage(cgImage: Self.cropped(image, to: region))
+    }
+
     /// Clear suspension AND present anything retained while the host's global
     /// presentation gate was armed. Needed for sessions created while the gate
     /// was already up (background launch on a locked device): their instance
@@ -4566,7 +4636,7 @@ public final class VNCSession {
               connectionState.isConnected,
               let transport = transportSession,
               await transport.holdsStandardVirtualDisplay,
-              !Task.isCancelled,
+              !Task.isCancelled, !isPictureInPictureActive,
               connectionState.isConnected,
               transportSession === transport else { return }
         logger.info("Leaving the remote virtual display before the app is suspended")
@@ -4607,6 +4677,7 @@ public final class VNCSession {
             ) {
                 guard !Task.isCancelled, let self else { return }
                 mediaWasBackgrounded = true
+                updateBackgroundAudio()
                 switch connectionState {
                 case .connected, .connecting, .reconnecting:
                     wasLiveWhenBackgrounded = true
@@ -4626,6 +4697,7 @@ public final class VNCSession {
                 guard !Task.isCancelled, let self else { return }
                 guard mediaWasBackgrounded else { continue }
                 mediaWasBackgrounded = false
+                updateBackgroundAudio()
                 let wasLive = wasLiveWhenBackgrounded
                 wasLiveWhenBackgrounded = false
                 #if !targetEnvironment(macCatalyst)
@@ -4704,7 +4776,8 @@ public final class VNCSession {
     private func scheduleBackgroundVirtualDisplayExit() {
         backgroundVirtualDisplayExitTask?.cancel()
         backgroundVirtualDisplayExitTask = nil
-        guard configuration.displaySizingMode == .matchClient,
+        guard !isPictureInPictureActive,
+              configuration.displaySizingMode == .matchClient,
               !isHighPerformanceMode,
               connectionState.isConnected,
               let assertion = BackgroundTaskAssertion(
@@ -4813,6 +4886,12 @@ public final class VNCSession {
 
     #endif
 
+    private func updateBackgroundAudio() {
+        #if os(iOS) && !targetEnvironment(macCatalyst)
+        remoteAudioPlayer?.setPlaybackSuspended(mediaWasBackgrounded && !isPictureInPictureActive)
+        #endif
+    }
+
     private var isTraceEnabled: Bool {
         configuration.enableProtocolTrace
     }
@@ -4849,7 +4928,9 @@ public final class VNCSession {
                 }
                 do {
                     remoteAudioPlayer = try AppleRemoteAudioPlayer(
+                        acquireAudioSession: configuration.acquireAudioSession,
                         playbackTimingSink: timingSink)
+                    updateBackgroundAudio()
                 } catch {
                         logger.error("Could not initialize remote audio: \(error.localizedDescription)")
                 }
