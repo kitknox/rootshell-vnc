@@ -222,6 +222,8 @@ struct DraggableHUDOverlay<Content: View>: UIViewRepresentable {
     var onReserveChange: ((CGFloat) -> Void)?
     /// The HUD's frame in the overlay, wherever it is put or dragged.
     var onFrameChange: ((CGRect) -> Void)?
+    /// The host's slot the HUD sits in instead, at the slot's scale.
+    var slot: VNCHUDSlot?
     @ViewBuilder var content: () -> Content
 
     func makeUIView(context: Context) -> DraggableHUDOverlayHostView {
@@ -247,6 +249,7 @@ struct DraggableHUDOverlay<Content: View>: UIViewRepresentable {
         view.addSubview(host.view)
         host.view.translatesAutoresizingMaskIntoConstraints = true
         view.attachPan()
+        view.slot = slot
         return view
     }
 
@@ -259,6 +262,7 @@ struct DraggableHUDOverlay<Content: View>: UIViewRepresentable {
         uiView.pinnedRowHeight = pinnedRowHeight
         uiView.onReserveChange = onReserveChange
         uiView.onFrameChange = onFrameChange
+        uiView.slot = slot
         uiView.setNeedsLayout()
     }
 
@@ -269,6 +273,7 @@ struct DraggableHUDOverlay<Content: View>: UIViewRepresentable {
         // A deferred report could otherwise land after the parent cleared its measurements.
         uiView.onReserveChange = nil
         uiView.onFrameChange = nil
+        uiView.releaseSlot()
         coordinator.host?.willMove(toParent: nil)
         coordinator.host?.view.removeFromSuperview()
         coordinator.host?.removeFromParent()
@@ -347,20 +352,95 @@ final class DraggableHUDOverlayHostView: UIView {
     /// overlay is nested inside a UIKit container.
     override func didMoveToWindow() {
         super.didMoveToWindow()
-        guard window != nil,
-              let controller = hostController, controller.parent == nil,
-              let parent = nearestViewController() else { return }
+        adoptHostController()
+    }
+
+    /// Under the controller of whichever view holds the bar. A slot in a
+    /// window-level container has none, so the window's root takes it.
+    func adoptHostController() {
+        guard let controller = hostController, controller.parent == nil,
+              let bar = hostedView, let container = bar.superview, let window = bar.window,
+              let parent = container.hudNearestViewController() ?? window.rootViewController else { return }
         parent.addChild(controller)
         controller.didMove(toParent: parent)
     }
 
-    private func nearestViewController() -> UIViewController? {
-        var responder: UIResponder? = self.next
-        while let current = responder {
-            if let vc = current as? UIViewController { return vc }
-            responder = current.next
+    func detachHostController() {
+        guard let controller = hostController, controller.parent != nil else { return }
+        controller.willMove(toParent: nil)
+        controller.removeFromParent()
+    }
+
+    // MARK: Slot
+
+    /// The host's slot the bar sits in while it owns it.
+    var slot: VNCHUDSlot? {
+        didSet {
+            guard slot !== oldValue else { return }
+            if let oldValue { release(oldValue) }
+            if let slot {
+                let previous = slot.slotView.owner
+                slot.slotView.owner = self
+                if let previous, previous !== self { previous.placeBar() }
+            }
+            placeBar()
+            setNeedsLayout()
         }
-        return nil
+    }
+
+    private var ownsSlot: Bool { slot?.slotView.owner === self }
+
+    func releaseSlot() {
+        if let slot { release(slot) }
+    }
+
+    private func release(_ slot: VNCHUDSlot) {
+        guard slot.slotView.owner === self else { return }
+        slot.slotView.owner = nil
+        DispatchQueue.main.async { [weak slot] in
+            if let slot, slot.slotView.owner == nil, slot.barHeight != 0 { slot.barHeight = 0 }
+        }
+        placeBar()
+    }
+
+    /// Moves the bar into the slot it owns, or back here. Detached from its
+    /// controller while it moves, so the view never enters a hierarchy
+    /// outside its parent's.
+    func placeBar() {
+        guard let bar = hostedView else { return }
+        let container: UIView = ownsSlot ? slot?.slotView ?? self : self
+        bar.isHidden = slot != nil && !ownsSlot
+        guard bar.superview !== container else { return }
+        isDragging = false
+        bar.layer.removeAllAnimations()
+        hostController?.willMove(toParent: nil)
+        bar.removeFromSuperview()
+        hostController?.removeFromParent()
+        container.addSubview(bar)
+        adoptHostController()
+        container.setNeedsLayout()
+    }
+
+    /// Along the bottom of the slot, at the bar's own size. Drawer rows open above.
+    func layoutBarInSlot() {
+        guard let slot, ownsSlot, let bar = hostedView, bar.superview === slot.slotView,
+              let host = hostController as? UIHostingController<AnyView> else { return }
+        let area = slot.slotView.bounds
+        guard area.width > 0 else { return }
+        var size = host.sizeThatFits(in: UIView.layoutFittingCompressedSize)
+        size.width = min(size.width, area.width)
+        guard size.width > 10, size.height > 10 else { return }
+        bar.bounds = CGRect(origin: .zero, size: size)
+        bar.center = CGPoint(x: area.midX, y: area.maxY - size.height / 2)
+        reportReserve(0)
+        // The composition preview stays in the screen, clear of no bar.
+        reportFrame(.zero)
+        let height = size.height
+        guard abs(slot.barHeight - height) > 0.5 else { return }
+        DispatchQueue.main.async { [weak self, weak slot] in
+            guard let self, let slot, slot.slotView.owner === self, slot.barHeight != height else { return }
+            slot.barHeight = height
+        }
     }
 
     // MARK: Dragging
@@ -381,7 +461,7 @@ final class DraggableHUDOverlayHostView: UIView {
 
     @objc func handlePan(_ gesture: UIPanGestureRecognizer) {
         // A pinned HUD stays put.
-        guard pinnedRowHeight == nil, let bar = hostedView else { return }
+        guard pinnedRowHeight == nil, let bar = hostedView, bar.superview === self else { return }
         let translation = gesture.translation(in: self)
         let nextCenter = HUDDockPosition.clamp(
             CGPoint(
@@ -512,6 +592,12 @@ final class DraggableHUDOverlayHostView: UIView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
+        if slot != nil {
+            // The slot's own layout places the bar; this pass covers a content resize.
+            reportReserve(0)
+            if ownsSlot { layoutBarInSlot() }
+            return
+        }
         if pinnedRowHeight == nil { reportReserve(0) }
         guard let bar = hostedView, bounds.width > 0, bounds.height > 0 else { return }
 
@@ -539,7 +625,7 @@ final class DraggableHUDOverlayHostView: UIView {
     /// Only intercept touches that land on the HUD; everything else passes
     /// through to the remote desktop underneath.
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
-        guard let bar = hostedView, bar.frame.contains(point) else { return nil }
+        guard let bar = hostedView, bar.superview === self, !bar.isHidden, bar.frame.contains(point) else { return nil }
         return super.hitTest(point, with: event)
     }
 }

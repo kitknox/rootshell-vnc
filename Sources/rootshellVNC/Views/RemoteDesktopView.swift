@@ -105,6 +105,7 @@ public struct RemoteDesktopView: View {
     private var desktopControls: VNCDesktopControls?
     #if canImport(UIKit)
     private var hudAccessory: HUDAccessory?
+    private var hudPlacement = VNCHUDPlacement.overlay
     #endif
     private let keyboardAvoidanceMode: VNCKeyboardAvoidanceMode
     /// Edges whose safe area the HUD keeps clear of. A host that covers a
@@ -252,6 +253,20 @@ public struct RemoteDesktopView: View {
             beside: { AnyView(beside($0)) })
         return copy
     }
+
+    /// Where the HUD goes. A slot keeps it at the slot's scale for a host
+    /// that shows this view scaled, and the screen keeps its whole area.
+    public func hudPlacement(_ placement: VNCHUDPlacement) -> Self {
+        var copy = self
+        copy.hudPlacement = placement
+        return copy
+    }
+    #endif
+
+    #if canImport(UIKit)
+    private var showsHUD: Bool { !hidesHUD && !hudPlacement.isHidden }
+    #else
+    private var showsHUD: Bool { !hidesHUD }
     #endif
 
     public var body: some View {
@@ -475,8 +490,8 @@ public struct RemoteDesktopView: View {
         #if canImport(UIKit)
         // The overlay's teardown never reports, so its last measurements would
         // keep shortening the screen and steering the composition preview.
-        .onChange(of: hidesHUD) { _, hidden in
-            guard hidden else { return }
+        .onChange(of: showsHUD) { _, shows in
+            guard !shows else { return }
             hudReserve = 0
             hudFrame.frame = .zero
             // The HUD holds the only control that releases the drag lock.
@@ -586,19 +601,21 @@ public struct RemoteDesktopView: View {
         #if canImport(UIKit)
         GeometryReader { proxy in
             let margin = HUDBar<EmptyView>.margin(for: hudAccessory)
-            let available = HUDBar<EmptyView>.availableWidth(
+            let slot = hudPlacement.slot
+            let available = slot?.width ?? HUDBar<EmptyView>.availableWidth(
                 containerWidth: proxy.size.width,
                 safeArea: proxy.safeAreaInsets,
                 safeAreaEdges: hudSafeAreaEdges,
                 margin: margin)
-            if !hidesHUD {
+            if showsHUD {
                 DraggableHUDOverlay(
                     inset: margin,
                     safeAreaEdges: hudSafeAreaEdges,
                     pinnedRowHeight: hudAccessory?.docksToBottom == true
                         ? hudAccessory?.buttonStyle(available).size.height : nil,
                     onReserveChange: { hudReserve = $0 },
-                    onFrameChange: { [hudFrame] in hudFrame.frame = $0 }
+                    onFrameChange: { [hudFrame] in hudFrame.frame = $0 },
+                    slot: slot
                 ) {
                     HUDBar(accessory: hudAccessory, availableWidth: available) {
                         hudMenu

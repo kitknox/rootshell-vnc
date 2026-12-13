@@ -56,6 +56,7 @@ public struct RemoteScreenView: View {
     private let hudMenuExtras: VNCHUDMenuExtras
     #if canImport(UIKit)
     private var hudAccessory: HUDAccessory?
+    private var hudPlacement = VNCHUDPlacement.overlay
     private var screenPlaceholder: AnyView?
     #endif
     private let touchHandler: TouchInputHandler
@@ -167,6 +168,14 @@ public struct RemoteScreenView: View {
             beside: { AnyView(beside($0)) })
         return copy
     }
+
+    /// Where the HUD goes. A slot keeps it at the slot's scale for a host
+    /// that shows this view scaled, and the screen keeps its whole area.
+    public func hudPlacement(_ placement: VNCHUDPlacement) -> Self {
+        var copy = self
+        copy.hudPlacement = placement
+        return copy
+    }
     #endif
 
     public var body: some View {
@@ -178,7 +187,8 @@ public struct RemoteScreenView: View {
                     width: geometry.size.width,
                     height: max(1, geometry.size.height - hudReserve))
                 let hudMargin = HUDBar<EmptyView>.margin(for: hudAccessory)
-                let hudWidth = HUDBar<EmptyView>.availableWidth(
+                let hudSlot = hudPlacement.slot
+                let hudWidth = hudSlot?.width ?? HUDBar<EmptyView>.availableWidth(
                     containerWidth: geometry.size.width,
                     safeArea: geometry.safeAreaInsets,
                     safeAreaEdges: hudSafeAreaEdges,
@@ -232,16 +242,19 @@ public struct RemoteScreenView: View {
                             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                     }
 
-                    DraggableHUDOverlay(
-                        inset: hudMargin,
-                        safeAreaEdges: hudSafeAreaEdges,
-                        pinnedRowHeight: hudAccessory?.docksToBottom == true
-                            ? hudAccessory?.buttonStyle(hudWidth).size.height : nil,
-                        onReserveChange: { hudReserve = $0 },
-                        onFrameChange: { [hudFrame] in hudFrame.frame = $0 }
-                    ) {
-                        HUDBar(accessory: hudAccessory, availableWidth: hudWidth) {
-                            hudMenu
+                    if !hudPlacement.isHidden {
+                        DraggableHUDOverlay(
+                            inset: hudMargin,
+                            safeAreaEdges: hudSafeAreaEdges,
+                            pinnedRowHeight: hudAccessory?.docksToBottom == true
+                                ? hudAccessory?.buttonStyle(hudWidth).size.height : nil,
+                            onReserveChange: { hudReserve = $0 },
+                            onFrameChange: { [hudFrame] in hudFrame.frame = $0 },
+                            slot: hudSlot
+                        ) {
+                            HUDBar(accessory: hudAccessory, availableWidth: hudWidth) {
+                                hudMenu
+                            }
                         }
                     }
                     CompositionPreviewLayer(
@@ -273,6 +286,12 @@ public struct RemoteScreenView: View {
                         reservingObstruction: shouldReserveKeyboardInset))
                     .accessibilityHidden(true)
             }
+        }
+        // The overlay's teardown never reports its last measurements.
+        .onChange(of: hudPlacement.isHidden) { _, hidden in
+            guard hidden else { return }
+            hudReserve = 0
+            hudFrame.frame = .zero
         }
         .onChange(of: keyboardActive) { _, active in
             if keyboardCapture.softwareKeyboardRequested != active {
