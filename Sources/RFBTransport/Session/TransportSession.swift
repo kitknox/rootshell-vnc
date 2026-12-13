@@ -262,6 +262,10 @@ public enum SessionEvent: Sendable {
     /// The Apple media UDP receive socket was opened.
     case appleMediaUDPStarted(localPort: UInt16)
 
+    /// The Mac already has a High Performance viewer. A lower bitrate
+    /// cannot free the slot, so the viewer should use Standard directly.
+    case appleMediaInUse
+
     /// High Performance media is failing on this path; the control channel
     /// is still healthy. Sustained loss repeats every two lossy windows.
     case appleMediaUnavailable(reason: String)
@@ -752,6 +756,7 @@ public actor TransportSession {
     private var appleMediaQualityWindowReceived = 0
     private var appleMediaQualityWindowLost = 0
     private var appleMediaConsecutiveLossyWindows = 0
+    private var appleMediaInUse = false
     private var reportedAppleMediaUnavailable = false
     private var appleRCTLTotalPacketsReceived: UInt32 = 0
     private var appleRCTLAudioPacketsReceived: UInt32 = 0
@@ -6170,6 +6175,7 @@ public actor TransportSession {
             finishVirtualDisplayRelease(confirmed: true)
             return
         }
+        guard !appleMediaInUse else { return }
         var offerReader = MessageReader(data: offerData)
         let offer = try AppleMediaStreamOffer(reader: &offerReader)
         if !isAppleMediaComCryptionTransition(offer.rawPayload) {
@@ -7013,7 +7019,7 @@ public actor TransportSession {
     }
 
     private func sendAppleMediaServerConfigurationIfNeeded() async throws {
-        guard !sentAppleMediaServerConfiguration else { return }
+        guard !appleMediaInUse, !sentAppleMediaServerConfiguration else { return }
 
         let configuration = try appleMediaServerConfigurationMessage()
         if rateControlEnabled, appleMediaRateController == nil {
@@ -7259,6 +7265,20 @@ public actor TransportSession {
             finishVirtualDisplayRelease(confirmed: true)
             return true
         }
+
+        // A Mac with an active High Performance viewer replies with this
+        // short, portless encoding-1010 record before the ordinary offers.
+        // Match the observed reply exactly: an unfamiliar port layout or a
+        // display reconfiguration alone is not evidence of contention.
+        if requestAppleMediaStream, appleMediaGenerationTracker.generation == 0,
+           message.body == Data([0, 3, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1]) {
+            if !appleMediaInUse {
+                appleMediaInUse = true
+                continuation?.yield(.appleMediaInUse)
+            }
+            return true
+        }
+        guard !appleMediaInUse else { return true }
 
         // No 1103 offer preceded this: password-only Macs and servers that
         // skip the 1103 exchange (wayshare) enter High Performance here.

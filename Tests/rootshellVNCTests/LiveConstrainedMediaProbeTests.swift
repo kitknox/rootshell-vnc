@@ -97,6 +97,8 @@ final class LiveConstrainedMediaProbeTests: XCTestCase {
                 case .displayInfo(let display):
                     manager.updateFrameGeometry(
                         width: Int(display.width), height: Int(display.height))
+                case .appleMediaInUse:
+                    probe.note("High Performance already in use")
                 case .appleMediaUnavailable(let reason):
                     probe.note("MEDIA UNAVAILABLE: \(reason)")
                 case .appleMediaRTPPacket, .framebufferUpdate, .udpDatagram,

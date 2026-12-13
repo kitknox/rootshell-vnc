@@ -1800,6 +1800,9 @@ public final class VNCSession {
 
         self.configuration = configuration
         intentionallyDisconnected = false
+        if configuration.videoQualityMode == .adaptive {
+            highPerformanceFallbackReason = nil
+        }
         // Handshake-level options changed (often precisely to escape a failing
         // video profile), so the media-recovery budget starts over.
         consecutiveMediaBootstrapReconnects = 0
@@ -2762,6 +2765,24 @@ public final class VNCSession {
 
         case .appleMediaUDPStarted(let localPort):
             logger.info("Apple media UDP started on local port \(localPort)")
+
+        case .appleMediaInUse:
+            // The read loop can deliver this one-shot reply before the dial
+            // that started it has cleared reconnectTask. Let that dial finish
+            // before asking reconnect(with:) to schedule its replacement.
+            if let reconnectTask { await reconnectTask.value }
+            guard !Task.isCancelled, transportSession === transport,
+                  connectionState.isConnected, !intentionallyDisconnected,
+                  configuration.videoQualityMode == .adaptive else { return }
+            if !fallBackToStandard(reason: "High Performance is already in use on this Mac") {
+                // The busy transport will never offer video. Give the user a
+                // retry if we cannot start the replacement connection.
+                cleanupTransport(clearCredentials: false)
+                retire(transport)
+                connectionState = .failed(String(
+                    localized: "High Performance is already in use. Try connecting in Standard mode.",
+                    bundle: .module))
+            }
 
         case .appleMediaUnavailable(let reason):
             stepDownHighPerformance(reason: reason)

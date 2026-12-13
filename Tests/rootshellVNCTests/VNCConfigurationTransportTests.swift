@@ -1171,6 +1171,43 @@ final class VNCConfigurationTransportTests: XCTestCase {
     }
 
     @MainActor
+    func testBusyReplyBufferedWithServerInitDuringModeSwitch() async throws {
+        let recorder = SuccessfulProviderRecorder()
+        var config = VNCConfiguration(
+            videoQualityMode: .standard, displaySizingMode: .matchClient,
+            reconnectionPolicy: VNCReconnectionPolicy(isEnabled: false, maximumAttempts: 0))
+        config.datagramProvider = { _, _, _ in
+            XCTFail("A busy Mac must not open a media socket")
+            throw VNCProtocolError.connectionClosed
+        }
+        let busy = SuccessfulRFBConnection(name: "Busy Mac", version: .apple)
+        await busy.enqueueServerBytes(Data([
+            0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 0xf2, 0, 16,
+            0, 3, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1
+        ]))
+        config.transportProvider = { host, port in
+            let connection = recorder.makeConnection(host: host, port: port)
+            return recorder.recorded.count == 2 ? busy : connection
+        }
+        let session = VNCSession(configuration: config)
+        defer { session.disconnect() }
+        try await session.connect(credentials: VNCCredentials(host: "mac.test", password: ""))
+        let ready = await waitUntil { session.connectionState.isConnected }
+        XCTAssertTrue(ready)
+
+        config.videoQualityMode = .adaptive
+        XCTAssertTrue(session.reconnect(with: config))
+        let recovered = await waitUntil {
+            session.connectionState.isConnected && session.serverName == "attempt-3"
+        }
+        XCTAssertTrue(recovered)
+        XCTAssertEqual(recorder.recorded.count, 3)
+        XCTAssertEqual(session.configuration.videoQualityMode, .standard)
+        XCTAssertEqual(session.configuration.displaySizingMode, .matchClient)
+        XCTAssertNotNil(session.highPerformanceFallbackReason)
+    }
+
+    @MainActor
     func testReconnectAppliesConfigurationAndRetainsActiveCredentials() async throws {
         let recorder = SuccessfulProviderRecorder()
         var configuration = VNCConfiguration(

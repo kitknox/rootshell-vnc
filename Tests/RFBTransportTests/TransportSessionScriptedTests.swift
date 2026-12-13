@@ -13,6 +13,47 @@ final class TransportSessionScriptedTests: XCTestCase {
         .serverDisplayInfo, .raw,
     ]
 
+    func testBusyMacReportsOnceBeforeOpeningMediaSockets() async throws {
+        let mac = await ScriptedHighPerformanceMac(requestsVirtualDisplays: false)
+        try await mac.session.connect()
+        let header = Self.rectangleHeader(x: 0, y: 0, width: 0, height: 0, encoding: 1010)
+        let busy = Data([0, 16, 0, 3, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1])
+        await mac.connection.enqueueServerBytes(Self.framebufferUpdate([
+            (header, busy), (header, busy)
+        ]))
+        // Real Macs can follow the refusal with ordinary offers. Neither
+        // the port-bearing AVC message nor the 1103 offer may start media.
+        var offer = Data(repeating: 0, count: AppleMediaStreamOffer.wirePayloadSize)
+        offer[1] = 1
+        offer[3] = 1
+        offer[8] = 0x17
+        offer[9] = 0x0c // 5900
+        offer[14] = 0x17
+        offer[15] = 0x0d // 5901
+        let stream = Self.rectangleHeader(x: 0, y: 0, width: 0, height: 0, encoding: 1103)
+        await mac.connection.enqueueServerBytes(Self.framebufferUpdate([
+            (header, Data([0, UInt8(offer.count)]) + offer), (stream, offer)
+        ]))
+        let count = await Self.withTimeout(seconds: 2) {
+            var reports = 0
+            var updates = 0
+            for await event in mac.session.events {
+                switch event {
+                case .appleMediaInUse: reports += 1
+                case .mediaStreamOffer, .appleMediaUDPStarted, .appleMediaUnavailable: return -1
+                case .framebufferUpdate:
+                    updates += 1
+                    if updates == 2 { return reports }
+                    try? await mac.session.finishFramebufferUpdate()
+                default: break
+                }
+            }
+            return -1
+        }
+        await mac.session.disconnect()
+        XCTAssertEqual(count, 1)
+    }
+
     func testNativeDisplaySelectionDoesNotConfirmHalfScaleOrRaceAnotherSelection() async throws {
         try await checkDisplaySelectionDuringScaling(deferred: false)
     }
