@@ -2802,6 +2802,12 @@ public final class VNCSession {
                 Task { await transport?.acknowledgeFileTransferBytes(bytes) }
             }
 
+        case .appleUserClosedConnection:
+            // Honor the Mac immediately, even during the foreground recovery
+            // window. Cancel retries and clear credentials before EOF arrives.
+            logger.info("The user at the Mac disconnected this viewer")
+            disconnect()
+
         case .appleSeparateSessionEnded:
             appleSeparateSessionEnded = true
 

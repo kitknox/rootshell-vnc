@@ -1811,6 +1811,49 @@ final class TransportSessionScriptedTests: XCTestCase {
         await session.disconnect()
     }
 
+    func testMacUserDisconnectPrecedesEOFOnlyForExplicitNotice() async throws {
+        for explicit in [true, false] {
+            let (connection, session) = await Self.sessionQuestionSession(
+                allowedActions: 0x7, preference: .shareConsole)
+            try await session.connect()
+            // The out-of-band FIN callback can run ahead of the last read.
+            await connection.reportTransportFailure(.connectionClosed)
+            if explicit {
+                await connection.enqueueServerBytes(Data([0x14, 0, 0, 4, 0, 1, 0, 1]))
+            }
+            await connection.finishServerStream()
+            let reported = await Self.withTimeout(seconds: 2) {
+                for await event in session.events {
+                    if case .appleUserClosedConnection = event { return true }
+                    if case .disconnected = event { break }
+                }
+                return false
+            }
+            await session.disconnect()
+            XCTAssertEqual(reported, explicit)
+        }
+    }
+
+    func testDecryptedMacUserDisconnectAcrossRecords() async throws {
+        let session = TransportSession(
+            host: "shared.test", port: 5900, password: "",
+            preferredEncodings: [.appleH264], connection: ScriptedRFBConnection())
+        // A different state value and a bell precede the split close.
+        try await session.ingestAppleDecryptedRFBPayload(
+            Data([0x14, 0, 0, 4, 0, 1, 0, 0, 2, 0x14, 0, 0, 4]))
+        try await session.ingestAppleDecryptedRFBPayload(Data([0, 1, 0, 1]))
+        await session.disconnect()
+        var events: [String] = []
+        for await event in session.events {
+            switch event {
+            case .bell: events.append("bell")
+            case .appleUserClosedConnection: events.append("close")
+            default: break
+            }
+        }
+        XCTAssertEqual(events, ["bell", "close"])
+    }
+
     func testEndOfSeparateSessionIsReported() async throws {
         for preference in AppleSessionPreference.allCases {
             let (connection, session) = await Self.sessionQuestionSession(

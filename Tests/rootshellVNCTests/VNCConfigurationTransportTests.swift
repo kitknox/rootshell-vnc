@@ -461,6 +461,32 @@ final class VNCConfigurationTransportTests: XCTestCase {
     }
 
     @MainActor
+    func testMacUserDisconnectStopsRecoveryWithOrWithoutClipboard() async throws {
+        for clipboard in [false, true] {
+            let connection = SuccessfulRFBConnection(name: "Mac", version: .apple)
+            var configuration = VNCConfiguration(
+                videoQualityMode: .standard,
+                reconnectionPolicy: VNCReconnectionPolicy(isEnabled: true, maximumAttempts: 3))
+            configuration.transportProvider = { _, _ in connection }
+            let session = VNCSession(configuration: configuration)
+            defer { session.disconnect() }
+            try await session.connect(credentials: VNCCredentials(
+                host: "apple.test", port: 5900, password: ""))
+            let connected = await waitUntil { session.connectionState.isConnected }
+            XCTAssertTrue(connected)
+            session.setRemoteSharedClipboardEnabled(clipboard)
+            await session.flushPendingInput()
+            await connection.enqueueServerBytes(Data([0x14, 0, 0, 4, 0, 1, 0, 1]))
+            let ended = await waitUntil { session.connectionState == .disconnected }
+            XCTAssertTrue(ended)
+            let requests = await connection.clipboardRequests
+            XCTAssertTrue(requests.isEmpty)
+            session.retryConnection()
+            XCTAssertEqual(session.connectionState, .disconnected)
+        }
+    }
+
+    @MainActor
     func testAppleChangeNoticeFetchWaitsForQueuedLocalUpload() async throws {
         let connection = SuccessfulRFBConnection(name: "Mac", version: .apple)
         var configuration = VNCConfiguration(videoQualityMode: .standard)

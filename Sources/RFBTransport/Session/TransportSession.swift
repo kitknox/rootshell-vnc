@@ -232,6 +232,9 @@ public enum SessionEvent: Sendable {
     /// logged in to, as it does when that session logs out.
     case appleSeparateSessionEnded
 
+    /// The user at the Mac explicitly disconnected this viewer.
+    case appleUserClosedConnection
+
     /// Apple display info pseudo-encoding received.
     case displayInfo(AppleDisplayInfo)
 
@@ -2447,7 +2450,7 @@ public actor TransportSession {
             if appleServerCapabilities.announcesSessionSelection {
                 try await selectPasswordOnlyAppleSession()
             }
-            // Without viewer info the server never sends pasteboard notices.
+            // Viewer info enables state changes, including a user disconnect.
             if appleServerCapabilities.supportsServerCommand(
                 AppleServerCapabilities.viewerInfoCommand) {
                 try await sendControlChannel(ClientMessage.appleViewerInfo(
@@ -2612,7 +2615,8 @@ public actor TransportSession {
                 case AppleClipboardProtocol.packedScrapMessageType:
                     try await handleApplePackedClipboard()
                 case 0x14:
-                    try await handleAppleAutoPasteboardInfo()
+                    let body = try await readControlChannel(exactly: 7)
+                    await handleAppleStateChange(body)
                 case AppleFileTransferProtocol.uploadRequestMessageType:
                     try await handleAppleUploadRequest()
                 case AppleFileTransferProtocol.dragMessageType:
@@ -2648,6 +2652,13 @@ public actor TransportSession {
         guard handshakeComplete,
               !isDisconnecting,
               !terminalDisconnectHandled else { return }
+        // A FIN can be reported before the reader consumes the final Apple
+        // state change. Give it a chance to drain, retaining a bounded
+        // fallback for stalled reads (e.g. while waiting for frame credit).
+        if error == .connectionClosed, stateMachine.negotiatedVersion?.isApple == true {
+            try? await Task.sleep(for: .milliseconds(250))
+            guard !isDisconnecting, !terminalDisconnectHandled else { return }
+        }
         log.error("TCP state reported connection loss: \(error.localizedDescription)")
         continuation?.yield(.error(error))
         await terminateUnexpectedConnection(error, origin: "tcp-state")
@@ -3743,11 +3754,14 @@ public actor TransportSession {
         }
     }
 
-    private func handleAppleAutoPasteboardInfo() async throws {
-        // Apple sends this fixed eight-byte notification after command 21 has
-        // enabled automatic pasteboard updates. It announces a change; the
-        // viewer must still issue command 11 to fetch the packed scrap.
-        _ = try await readControlChannel(exactly: 7)
+    /// Both transports strip the 0x14 type byte. screensharingd's
+    /// LocalUserClosedConnection sends padding, length 4, kind 1, value 1.
+    /// Match the entire body so other notices still follow the clipboard path.
+    private func handleAppleStateChange(_ body: Data) async {
+        if body.elementsEqual([0, 0, 4, 0, 1, 0, 1]) {
+            continuation?.yield(.appleUserClosedConnection)
+            return
+        }
         guard sharedClipboardEnabled else { return }
         do {
             try await requestRemoteClipboard(forChangeNotice: true)
@@ -5869,16 +5883,9 @@ public actor TransportSession {
                 guard base + 8 <= appleDecryptedRFBBuffer.endIndex else {
                     return
                 }
+                let body = appleDecryptedRFBBuffer[(base + 1)..<(base + 8)]
                 appleDecryptedRFBBuffer.removeSubrange(base..<base + 8)
-                if sharedClipboardEnabled {
-                    do {
-                        try await requestRemoteClipboard(forChangeNotice: true)
-                    } catch {
-                        log.warning(
-                            "Unable to request changed Apple clipboard: "
-                                + error.localizedDescription)
-                    }
-                }
+                await handleAppleStateChange(body)
             default:
                 return
             }
@@ -9391,7 +9398,7 @@ private final class SessionEventGate {
     /// State, failures and the disconnect always pass straight through.
     private static func waits(_ event: SessionEvent) -> Bool {
         switch event {
-        case .stateChanged, .error, .disconnected: false
+        case .stateChanged, .error, .disconnected, .appleUserClosedConnection: false
         default: true
         }
     }
