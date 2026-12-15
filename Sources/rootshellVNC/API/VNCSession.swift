@@ -914,7 +914,7 @@ public final class VNCSession {
 
     /// Number of independently decoded Apple video displays in the current
     /// media generation.
-    public private(set) var activeVideoDisplayCount: Int = 1
+    public internal(set) var activeVideoDisplayCount: Int = 1
 
     /// Server display rectangles, normalized into framebuffer coordinates and
     /// ordered as announced by the server (primary first). Standard mode uses
@@ -3079,6 +3079,15 @@ public final class VNCSession {
         return (0..<count).map {
             CGRect(x: CGFloat($0) * width, y: 0, width: width, height: height)
         }
+    }
+
+    /// The region of video display `index` in ``presentedVideoDisplayRegions``,
+    /// when the session shows more than one display; otherwise nil.
+    func presentedVideoDisplayRegion(at index: Int) -> CGRect? {
+        guard isHighPerformanceMode else { return nil }
+        let regions = presentedVideoDisplayRegions
+        guard regions.count > 1, regions.indices.contains(index) else { return nil }
+        return regions[index]
     }
 
     private func handleFramebufferUpdate(

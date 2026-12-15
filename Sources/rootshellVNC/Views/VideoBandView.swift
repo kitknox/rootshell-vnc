@@ -522,6 +522,9 @@ private final class BandHostView: UIView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
+        // A newer view took the layer; an old view that still lays out must
+        // not size it to its own bounds.
+        guard renderer.containerLayer.superlayer === layer else { return }
         #if os(visionOS)
         let scale = traitCollection.displayScale
         #else

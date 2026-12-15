@@ -145,4 +145,56 @@ final class PointerOriginTests: XCTestCase {
             XCTAssertNil(session.presentedFramebufferRegion)
         }
     }
+
+    // MARK: - One of two video displays in a view
+
+    private func twoVirtualDisplaySession() async -> VNCSession {
+        let session = VNCSession(configuration: VNCConfiguration(
+            videoQualityMode: .adaptive,
+            displaySizingMode: .matchClient,
+            displayMode: .twoVirtualDisplays))
+        await session.handleServerInit(ServerInit(
+            framebufferWidth: 5760,
+            framebufferHeight: 1800,
+            pixelFormat: .bgra8888,
+            name: "Mac"))
+        session.isHighPerformanceMode = true
+        session.activeVideoDisplayCount = 2
+        return session
+    }
+
+    func testEachOfTwoVideoDisplaysHasItsRegion() async {
+        let session = await twoVirtualDisplaySession()
+
+        XCTAssertEqual(
+            session.presentedVideoDisplayRegion(at: 0),
+            CGRect(x: 0, y: 0, width: 2880, height: 1800))
+        XCTAssertEqual(
+            session.presentedVideoDisplayRegion(at: 1),
+            CGRect(x: 2880, y: 0, width: 2880, height: 1800))
+        XCTAssertNil(session.presentedVideoDisplayRegion(at: 2))
+    }
+
+    func testOneVideoDisplayHasNoRegionToChoose() async {
+        let session = await twoVirtualDisplaySession()
+        session.activeVideoDisplayCount = 1
+
+        XCTAssertNil(session.presentedVideoDisplayRegion(at: 0))
+        XCTAssertNil(session.presentedVideoDisplayRegion(at: 1))
+    }
+
+    func testAPointInTheViewOfTheSecondDisplayAddsItsOffset() async throws {
+        let session = await twoVirtualDisplaySession()
+        let region = try XCTUnwrap(session.presentedVideoDisplayRegion(at: 1))
+
+        // The view shows only this display, at half size.
+        let point = try XCTUnwrap(RemoteViewportState().framebufferPoint(
+            for: CGPoint(x: 720, y: 450),
+            viewSize: CGSize(width: 1440, height: 900),
+            framebufferSize: region.size))
+        XCTAssertEqual(CGPoint(
+            x: point.x + session.presentedInputOrigin.x + region.minX,
+            y: point.y + session.presentedInputOrigin.y + region.minY),
+            CGPoint(x: 4320, y: 900))
+    }
 }
