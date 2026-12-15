@@ -1967,11 +1967,13 @@ public actor TransportSession {
     /// Whether this session can switch its virtual display to HDR: a High
     /// Performance session on a server with the display command. The Mac
     /// leaves a low-bandwidth (mode 5) HDR offer unanswered, so that profile
-    /// stays SDR.
+    /// stays SDR. Two virtual displays stay SDR too: switching sends the
+    /// display request again, which they never do.
     public var supportsVirtualDisplayHDR: Bool {
         usesAppleVirtualDisplays
             && requestAppleMediaStream
             && appleMediaBandwidthProfile != .constrained
+            && !requestsTwoAppleVirtualDisplays
     }
 
     /// The HDR choice the next display request carries.
@@ -2002,6 +2004,15 @@ public actor TransportSession {
                 : .standardSetDesktopSize
         }
 
+        if requestsTwoAppleVirtualDisplays, sentAppleVirtualDisplay {
+            // Apple's viewer never resizes two virtual displays.
+            log.info(
+                "Two virtual displays keep their size; not sending "
+                    + "\(pixelWidth)x\(pixelHeight)")
+            pendingRemoteDisplaySize = nil
+            emitAppleRemoteDisplayResizeSettled()
+            return .appleVirtualDisplay
+        }
         pendingRemoteDisplaySize = requested
         emitAppleRemoteDisplayResizeSettled()
         if usesAppleVirtualDisplays, !requestAppleMediaStream {
@@ -3905,6 +3916,10 @@ public actor TransportSession {
 
             case .sendSetEncodings(let encodings):
                 if requestAppleMediaStream && !sentAppleMediaStreamConfiguration {
+                    // Two virtual displays go first, as in Apple's viewer.
+                    if let twoDisplays = initialTwoAppleVirtualDisplaysMessage() {
+                        pending.append(twoDisplays)
+                    }
                     if requestedDisplayCount > 1,
                        !sentAppleMediaInitialSetDisplay {
                         // Display selection must precede media message one.
@@ -5204,6 +5219,73 @@ public actor TransportSession {
             "Requested standard remote desktop \(request.width)x\(request.height)")
     }
 
+    /// High Performance with two virtual displays.
+    private var requestsTwoAppleVirtualDisplays: Bool {
+        requestAppleMediaStream && requestsVirtualDisplays && requestedDisplayCount > 1
+    }
+
+    /// The pixel size of each of the two virtual displays: from the
+    /// latest DisplayInfo2 (the Mac's real sizes, also after the user changes
+    /// them in System Settings), else the size asked for. Nil when this session
+    /// does not ask for two displays. The video renderers must use these, not
+    /// the window size: the Mac does not follow the window.
+    public var twoVirtualDisplayPixelSizes: [(width: Int, height: Int)]? {
+        guard requestsTwoAppleVirtualDisplays, let asked = lastSentRemoteDisplaySize else { return nil }
+        let announced = appleMediaDisplayInfos.filter { $0.width > 0 && $0.height > 0 }
+        if announced.count >= 2 {
+            return announced.prefix(2).map { (Int($0.width), Int($0.height)) }
+        }
+        return Array(repeating: (Int(asked.pixelWidth), Int(asked.pixelHeight)), count: 2)
+    }
+
+    /// Apple's viewer asks for its two virtual displays right after
+    /// login, before SetEncodings and the media configuration, and never resizes
+    /// them (`AppleTwoVirtualDisplays`). Returns the command to send first in the
+    /// initial burst, or nil when this session does not ask for two displays.
+    ///
+    /// The size is the one staged before connecting, else Apple's default. The
+    /// displays keep it for the whole session; the user picks another
+    /// resolution in the Mac's System Settings > Displays.
+    private func initialTwoAppleVirtualDisplaysMessage() -> Data? {
+        guard requestsTwoAppleVirtualDisplays,
+              !sentAppleVirtualDisplay,
+              !virtualDisplayReleaseRequested else { return nil }
+        guard usesAppleVirtualDisplays else {
+            log.info("Two virtual displays: the server does not list command 29; not asking")
+            return nil
+        }
+        let requested = pendingRemoteDisplaySize ?? PendingRemoteDisplaySize(
+            pixelWidth: AppleTwoVirtualDisplays.defaultPixelWidth,
+            pixelHeight: AppleTwoVirtualDisplays.defaultPixelHeight,
+            pointWidth: AppleTwoVirtualDisplays.defaultPointWidth,
+            pointHeight: AppleTwoVirtualDisplays.defaultPointHeight)
+        let displays = AppleTwoVirtualDisplays.displays(
+            pixelWidth: requested.pixelWidth,
+            pixelHeight: requested.pixelHeight,
+            pointWidth: requested.pointWidth,
+            pointHeight: requested.pointHeight)
+        let message = ClientMessage.appleDisplayConfiguration(
+            AppleDisplayConfiguration(displays: displays)).serialize()
+        // The media offer that follows is built from these dimensions, and
+        // DisplayInfo2 takes its stream count from `lastSentRemoteDisplaySize`.
+        fbWidth = requested.pixelWidth
+        fbHeight = requested.pixelHeight
+        appleMediaDisplayCount = displays.count
+        appleMediaActiveCaptureLumaSamples = Int(requested.pixelWidth)
+            * Int(requested.pixelHeight) * displays.count
+        activeAppleMediaTilesPerFrame = selectedAppleMediaTilesPerFrame(
+            pixelWidth: Int(requested.pixelWidth),
+            pixelHeight: Int(requested.pixelHeight))
+        sentAppleVirtualDisplay = true
+        lastSentRemoteDisplaySize = requested
+        pendingRemoteDisplaySize = nil
+        emitAppleRemoteDisplayResizeSettled()
+        log.info(
+            "Asking for 2 virtual displays of \(requested.pixelWidth)x\(requested.pixelHeight) "
+                + "pixels (\(requested.pointWidth)x\(requested.pointHeight) points)")
+        return message
+    }
+
     private func sendAppleVirtualDisplaySize(
         _ requested: PendingRemoteDisplaySize
     ) async throws {
@@ -5222,22 +5304,15 @@ public actor TransportSession {
             flags: modeFlags)
         // These are fixed capability maxima, not the active mode or an active
         // resolution cap. The requested pixel/point pair below selects 2×.
-        let displayCount = requestAppleMediaStream ? requestedDisplayCount : 1
-        let displays = (0..<displayCount).map { index in
-            AppleVirtualDisplay(
-                name: displayCount == 1
-                    ? "rootshell Virtual Display"
-                    : "rootshell Virtual Display \(index + 1)",
-                widthInMillimeters: Float(requested.pointWidth) * millimetersPerPoint,
-                heightInMillimeters: Float(requested.pointHeight) * millimetersPerPoint,
-                maximumPixelWidth: appleVirtualDisplayMaximumPixelWidth,
-                maximumPixelHeight: appleVirtualDisplayMaximumPixelHeight,
-                originX: UInt16(Int(requested.pixelWidth) * index),
-                identifier: UInt32(7 + index),
-                modes: [mode])
-        }
+        let display = AppleVirtualDisplay(
+            name: "rootshell Virtual Display",
+            widthInMillimeters: Float(requested.pointWidth) * millimetersPerPoint,
+            heightInMillimeters: Float(requested.pointHeight) * millimetersPerPoint,
+            maximumPixelWidth: appleVirtualDisplayMaximumPixelWidth,
+            maximumPixelHeight: appleVirtualDisplayMaximumPixelHeight,
+            modes: [mode])
         let message = ClientMessage.appleDisplayConfiguration(
-            AppleDisplayConfiguration(displays: displays))
+            AppleDisplayConfiguration(displays: [display]))
         guard requestAppleMediaStream else {
             // The framebuffer keeps its size until DisplayInfo2 announces the
             // new display. Mark the change in flight before the write
@@ -5277,7 +5352,6 @@ public actor TransportSession {
         let requestedDisplayLumaSamples = Int(requested.pixelWidth)
             * Int(requested.pixelHeight)
         appleMediaActiveCaptureLumaSamples = requestedDisplayLumaSamples
-            * displays.count
         // Keep decoder packetization aligned with the replacement capture
         // graph, not the physical topology that generation one is retiring.
         activeAppleMediaTilesPerFrame = selectedAppleMediaTilesPerFrame(
@@ -5292,7 +5366,7 @@ public actor TransportSession {
         let previousDisplayCount = appleMediaDisplayCount
         fbWidth = requested.pixelWidth
         fbHeight = requested.pixelHeight
-        appleMediaDisplayCount = displays.count
+        appleMediaDisplayCount = 1
         if requestAppleMediaStream {
             appleDisplayReconfigurationGeneration =
                 appleMediaGenerationTracker.generation &+ 1
@@ -5324,16 +5398,13 @@ public actor TransportSession {
         }
         sentAppleVirtualDisplay = true
         emitAppleRemoteDisplayResizeSettled()
-        let aggregateWidth = UInt16(min(
-            Int(UInt16.max),
-            Int(requested.pixelWidth) * displays.count))
         appleRemoteDisplaySizeSink?(
-            aggregateWidth,
+            requested.pixelWidth,
             requested.pixelHeight)
         log.info(
             "Requested Apple dynamic virtual display \(requested.pixelWidth)x"
                 + "\(requested.pixelHeight) pixels (\(requested.pointWidth)x"
-                + "\(requested.pointHeight) points), count=\(displays.count) "
+                + "\(requested.pointHeight) points), "
                 + "captureLuma=\(appleMediaActiveCaptureLumaSamples) "
                 + "tiles=\(activeAppleMediaTilesPerFrame) hdr=\(requested.hdr)")
     }

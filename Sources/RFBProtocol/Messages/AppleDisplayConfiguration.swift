@@ -52,9 +52,10 @@ public struct AppleVirtualDisplay: Sendable, Equatable {
     public let heightInMillimeters: Float
     public let maximumPixelWidth: UInt32
     public let maximumPixelHeight: UInt32
-    public let originX: UInt16
-    public let originY: UInt16
-    public let identifier: UInt32
+    /// The names are those in screensharingd's log.
+    public let nativeModeIndex: UInt16
+    public let preferredModeIndex: UInt16
+    public let rotations: UInt32
     public let modes: [AppleVirtualDisplayMode]
 
     public init(
@@ -65,9 +66,9 @@ public struct AppleVirtualDisplay: Sendable, Equatable {
         heightInMillimeters: Float,
         maximumPixelWidth: UInt32,
         maximumPixelHeight: UInt32,
-        originX: UInt16 = 0,
-        originY: UInt16 = 0,
-        identifier: UInt32 = 7,
+        nativeModeIndex: UInt16 = 0,
+        preferredModeIndex: UInt16 = 0,
+        rotations: UInt32 = 7,
         modes: [AppleVirtualDisplayMode]
     ) {
         precondition(!modes.isEmpty && modes.count <= Int(UInt16.max))
@@ -78,9 +79,9 @@ public struct AppleVirtualDisplay: Sendable, Equatable {
         self.heightInMillimeters = heightInMillimeters
         self.maximumPixelWidth = maximumPixelWidth
         self.maximumPixelHeight = maximumPixelHeight
-        self.originX = originX
-        self.originY = originY
-        self.identifier = identifier
+        self.nativeModeIndex = nativeModeIndex
+        self.preferredModeIndex = preferredModeIndex
+        self.rotations = rotations
         self.modes = modes
     }
 

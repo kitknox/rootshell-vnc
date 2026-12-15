@@ -629,6 +629,52 @@ final class TransportSessionScriptedTests: XCTestCase {
         await session.disconnect()
     }
 
+    /// The request of one Standard virtual display, written out by hand.
+    func testAppleStandardVirtualDisplayRequestBytes() async throws {
+        let connection = ScriptedRFBConnection()
+        var script = ProtocolVersion.apple.wireBytes()
+        script.append(contentsOf: [1, SecurityType.none.rawValue])
+        script.append(contentsOf: [0, 0, 0, 0])
+        script.append(Self.appleServerInitMessage(
+            width: 6,
+            height: 4,
+            name: "Standard Mac",
+            flags: 0x52,
+            serverCommands: [AppleServerCapabilities.displayConfigurationCommand]))
+        await connection.enqueueServerBytes(script)
+
+        let session = TransportSession(
+            host: "standard-bytes.test",
+            port: 5900,
+            password: "",
+            preferredEncodings: [.raw],
+            requestsVirtualDisplays: true,
+            connection: connection)
+        await session.setVirtualDisplayReleaseTiming(
+            timeout: .milliseconds(20), wakeSettle: .zero)
+        _ = try await session.requestRemoteDisplaySize(
+            pixelWidth: 3632, pixelHeight: 2272, pointWidth: 1816, pointHeight: 1136)
+        try await session.connect()
+
+        var expected = Data([0x1d, 0x00, 0x00, 0xc0, 0x00, 0x01, 0x00, 0x01, 0, 0, 0, 0])
+        expected.append(contentsOf: [0x00, 0xb8])
+        let name = Data("rootshell Virtual Display".utf8)
+        expected.append(name + Data(repeating: 0, count: 120 - name.count))
+        expected.append(contentsOf: [0, 0, 0, 1, 0, 0, 0, 0]) // Dynamic Resolution, attributes
+        expected.append(contentsOf: [0x43, 0xd1, 0xaa, 0x5b, 0x43, 0x83, 0x28, 0x08]) // millimeters
+        expected.append(contentsOf: [0, 0, 0x20, 0, 0, 0, 0x20, 0]) // maximum 8192 x 8192
+        expected.append(contentsOf: [0, 0, 0, 0, 0, 0, 0, 7, 0, 1])
+        expected.append(contentsOf: [
+            0x00, 0x00, 0x0e, 0x30, 0x00, 0x00, 0x08, 0xe0,
+            0x00, 0x00, 0x07, 0x18, 0x00, 0x00, 0x04, 0x70,
+        ])
+        expected.append(contentsOf: [0x40, 0x4e, 0, 0, 0, 0, 0, 0]) // 60 Hz
+        expected.append(contentsOf: [0, 0, 0, 0]) // mode flags
+        let sent = await connection.sentBytes()
+        XCTAssertEqual(Self.occurrenceCount(of: expected, in: sent), 1)
+        await session.disconnect()
+    }
+
     /// Absolute control rides ahead of the first command 29, stays held while
     /// a queued change follows, and is released once after the last settles.
     func testAppleMatchClientHoldsAbsoluteControlAcrossBackToBackChanges() async throws {

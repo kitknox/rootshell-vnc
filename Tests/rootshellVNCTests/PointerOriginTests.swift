@@ -1,5 +1,6 @@
 import CoreGraphics
 import RFBProtocol
+import RFBRendering
 import XCTest
 @testable import rootshellVNC
 
@@ -123,6 +124,72 @@ final class PointerOriginTests: XCTestCase {
             ])
             session.isHighPerformanceMode = true
             XCTAssertEqual(session.presentedInputOrigin, .zero)
+        }
+    }
+
+    /// With displays of different sizes the pointer must use the canvas the
+    /// picture uses, not two times the first display.
+    func testTwoVirtualDisplaysOfDifferentSizesShareOneCanvas() async {
+        let session = VNCSession(configuration: VNCConfiguration(
+            videoQualityMode: .adaptive,
+            displaySizingMode: .matchClient,
+            displayMode: .twoVirtualDisplays))
+        session.isHighPerformanceMode = true
+        session.activeVideoDisplayCount = 2
+        await session.updateRemoteDisplayRegions([
+            AppleDisplayInfo(
+                displayIndex: 10, originX: 0, originY: 0,
+                width: 2880, height: 1800, flags: 0),
+            AppleDisplayInfo(
+                displayIndex: 11, originX: 2880, originY: 0,
+                width: 3840, height: 2160, flags: 0),
+        ])
+        await session.applyAcceptedMediaStreamGeometry(VideoFrameGeometry(
+            width: 2880, height: 1800, mediaGeneration: 1))
+
+        let regions = session.presentedVideoDisplayRegions
+        XCTAssertEqual(regions, [
+            CGRect(x: 0, y: 0, width: 2880, height: 1800),
+            CGRect(x: 2880, y: 0, width: 3840, height: 2160),
+        ])
+        XCTAssertEqual(session.presentedFramebufferSize, CGSize(width: 6720, height: 2160))
+        XCTAssertEqual(session.presentedFramebufferSize, regions[0].union(regions[1]).size)
+        XCTAssertEqual(session.framebufferWidth, 6720)
+        XCTAssertEqual(session.framebufferHeight, 2160)
+        XCTAssertEqual(session.loginPasswordFocusPoint.x, 1440, "the middle of the first display")
+        XCTAssertEqual(session.loginPasswordFocusPoint.y, 900)
+    }
+
+    /// The user changes the resolution of either display in the Mac's System
+    /// Settings. A tiled stream does not report it: the layout alone must
+    /// resize the canvas and the renderer of that display.
+    func testANewLayoutResizesTheRendererOfTheChangedDisplay() async {
+        let session = VNCSession(configuration: VNCConfiguration(
+            videoQualityMode: .adaptive,
+            displaySizingMode: .matchClient,
+            displayMode: .twoVirtualDisplays))
+        session.isHighPerformanceMode = true
+        session.activeVideoDisplayCount = 2
+        let sizes = [(3840, 2160), (2880, 1800)]
+        for first in sizes {
+            for second in sizes {
+                await session.updateRemoteDisplayRegions([
+                    AppleDisplayInfo(
+                        displayIndex: 10, originX: 0, originY: 0,
+                        width: UInt32(first.0), height: UInt32(first.1), flags: 0),
+                    AppleDisplayInfo(
+                        displayIndex: 11, originX: Int32(first.0), originY: 0,
+                        width: UInt32(second.0), height: UInt32(second.1), flags: 0),
+                ])
+                let renderers = [session.videoBandRenderer, session.secondaryVideoBandRenderer]
+                XCTAssertEqual(renderers.map(\.screenWidth), [CGFloat(first.0), CGFloat(second.0)])
+                XCTAssertEqual(renderers.map(\.screenHeight), [CGFloat(first.1), CGFloat(second.1)])
+                XCTAssertEqual(session.framebufferWidth, first.0 + second.0)
+                XCTAssertEqual(session.framebufferHeight, max(first.1, second.1))
+                XCTAssertEqual(
+                    session.presentedFramebufferSize,
+                    CGSize(width: first.0 + second.0, height: max(first.1, second.1)))
+            }
         }
     }
 

@@ -16,8 +16,9 @@ import XCTest
 /// `VNC_TEST_VIEW_SIZE=1512x982` picks the viewport in points (2× pixels).
 /// `ROOTSHELL_VNC_TILES_PER_FRAME=4` makes the Mac send four tiles, which go
 /// through the band compositor. `VNC_TEST_DISPLAY_COUNT=2` asks for two
-/// virtual displays. `VNC_TEST_BANDWIDTH=constrained` picks the low-bandwidth
-/// profile, which must refuse HDR.
+/// virtual displays, which must refuse HDR like the low-bandwidth profile:
+/// both show a first picture and stay SDR. `VNC_TEST_BANDWIDTH=constrained`
+/// picks the low-bandwidth profile, which must refuse HDR.
 final class LiveVirtualDisplayHDRTests: XCTestCase {
     @MainActor
     func testTogglingHDRChangesThePresentedFormat() async throws {
@@ -102,15 +103,16 @@ final class LiveVirtualDisplayHDRTests: XCTestCase {
         try await Task.sleep(for: .seconds(6))
         print("HDR PROBE canRequest=\(session.canRequestVirtualDisplayHDR) presented=\(presented)")
         XCTAssertFalse(presented.contains(where: isHDR))
-        if lowBandwidth {
-            // The Mac never answers a low-bandwidth HDR offer.
+        if lowBandwidth || displayCount == 2 {
+            // The Mac never answers a low-bandwidth HDR offer, and two virtual
+            // displays are asked for once, in SDR.
             XCTAssertFalse(session.canRequestVirtualDisplayHDR)
             session.setVirtualDisplayHDR(true)
             XCTAssertFalse(session.isVirtualDisplayHDREnabled)
             let commits = session.videoBandRenderer.frameCommitCount
             try await Task.sleep(for: .seconds(4))
             XCTAssertFalse(presented.contains(where: isHDR))
-            print("HDR PROBE low bandwidth stayed SDR; frames since="
+            print("HDR PROBE stayed SDR (low bandwidth or two displays); frames since="
                 + "\(session.videoBandRenderer.frameCommitCount - commits)")
             return
         }

@@ -844,12 +844,14 @@ public final class VNCSession {
     /// HDR can be asked for: a High Performance session with Dynamic Resolution
     /// (Match Client) on a server that has the display command, so it shows an
     /// Apple virtual display. Not with the low-bandwidth profile, whose HDR
-    /// offer the Mac leaves unanswered. The host app also checks that its own
+    /// offer the Mac leaves unanswered, and not with two virtual displays,
+    /// which are never asked for again. The host app also checks that its own
     /// screen can show HDR (EDR headroom above 1).
     public var canRequestVirtualDisplayHDR: Bool {
         connectionState.isConnected
             && isHighPerformanceMode
             && configuration.displaySizingMode == .matchClient
+            && configuration.displayMode != .twoVirtualDisplays
             && configuration.highPerformanceBandwidth != .constrained
             && serverCapabilities?.supportsServerCommand(
                 AppleServerCapabilities.displayConfigurationCommand) == true
@@ -914,7 +916,7 @@ public final class VNCSession {
 
     /// Number of independently decoded Apple video displays in the current
     /// media generation.
-    public private(set) var activeVideoDisplayCount: Int = 1
+    public internal(set) var activeVideoDisplayCount: Int = 1
 
     /// Server display rectangles, normalized into framebuffer coordinates and
     /// ordered as announced by the server (primary first). Standard mode uses
@@ -2972,6 +2974,24 @@ public final class VNCSession {
         standardPipeline.updateDisplayRegions(remoteDisplayRegions)
         standardFramebufferRenderer.setCropRegion(presentedFramebufferRegion)
         applyDiscoveredRemoteMediaGeometry()
+        await applyTwoVirtualDisplayLayout()
+    }
+
+    /// Two virtual displays take their sizes from the Mac's layout. Either one
+    /// can change in the Mac's System Settings, and a tiled stream does not
+    /// report its new size, so the layout sets the canvas and both renderers.
+    /// Returns false when the session does not show two virtual displays yet.
+    @discardableResult
+    private func applyTwoVirtualDisplayLayout() async -> Bool {
+        guard isHighPerformanceMode, let pair = twoVirtualDisplayRegions else { return false }
+        let canvas = pair[0].union(pair[1])
+        await applyDesktopResizeMetadata(
+            width: UInt16(clamping: Int(canvas.width)),
+            height: UInt16(clamping: Int(canvas.height)),
+            mediaDisplaySizeOverride: (
+                width: Int(pair[0].width),
+                height: Int(pair[0].height)))
+        return true
     }
 
     /// ServerInit is the full physical desktop union, while Apple's media
@@ -3039,6 +3059,10 @@ public final class VNCSession {
 
     /// Where the click for the Login Window's password field goes.
     var loginPasswordFocusPoint: (x: UInt16, y: UInt16) {
+        // The middle of two displays is the edge between them.
+        if let first = twoVirtualDisplayRegions?.first {
+            return (UInt16(clamping: Int(first.midX)), UInt16(clamping: Int(first.midY)))
+        }
         let size = pointerIsRelativeToDisplay
             ? presentedFramebufferSize
             : CGSize(width: framebufferWidth, height: framebufferHeight)
@@ -3046,13 +3070,45 @@ public final class VNCSession {
     }
 
     var presentedFramebufferSize: CGSize {
-        presentedFramebufferRegion?.size ?? CGSize(
+        // The framebuffer can still have the size of the desktop before the
+        // two displays.
+        if let pair = twoVirtualDisplayRegions {
+            return pair[0].union(pair[1]).size
+        }
+        return presentedFramebufferRegion?.size ?? CGSize(
             width: framebufferWidth,
             height: framebufferHeight)
     }
 
+    /// The regions of the two virtual displays as the Mac announced them, moved
+    /// so that their union starts at zero. Nil unless the session shows two
+    /// virtual displays whose regions are known.
+    private var twoVirtualDisplayRegions: [CGRect]? {
+        guard configuration.displayMode == .twoVirtualDisplays,
+              max(1, activeVideoDisplayCount) == 2,
+              remoteDisplayRegions.count >= 2 else { return nil }
+        let pair = Array(remoteDisplayRegions.prefix(2))
+        let union = pair[0].union(pair[1])
+        return pair.map { $0.offsetBy(dx: -union.minX, dy: -union.minY) }
+    }
+
+    /// The pixel sizes of two virtual displays: the Mac's, never the window's.
+    /// Before the Mac announces them, the size the transport asked for.
+    private func twoVirtualDisplaySizes(
+        from transport: TransportSession?
+    ) async -> [(width: Int, height: Int)]? {
+        if let pair = twoVirtualDisplayRegions {
+            return pair.map { (Int($0.width), Int($0.height)) }
+        }
+        return await transport?.twoVirtualDisplayPixelSizes
+    }
+
     var presentedVideoDisplayRegions: [CGRect] {
         let count = max(1, activeVideoDisplayCount)
+        // Equal halves of the framebuffer only while the sizes are not known yet.
+        if let pair = twoVirtualDisplayRegions {
+            return pair
+        }
         if configuration.displaySizingMode != .matchClient,
            remoteDisplayRegions.count >= count {
             if count == 1,
@@ -3244,8 +3300,12 @@ public final class VNCSession {
             height: height,
             resizeExistingRenderer: resizeExistingRenderer)
         guard geometryChanged || mediaDisplaySizeOverride != nil else { return }
+        let twoDisplaySizes = await twoVirtualDisplaySizes(from: transportSession)
 
         func mediaDisplaySize(at index: Int) -> (width: Int, height: Int) {
+            if let twoDisplaySizes, twoDisplaySizes.indices.contains(index) {
+                return twoDisplaySizes[index]
+            }
             if let mediaDisplaySizeOverride {
                 return mediaDisplaySizeOverride
             }
@@ -3413,6 +3473,7 @@ public final class VNCSession {
               geometry.width <= Int(UInt16.max),
               geometry.height <= Int(UInt16.max) else { return }
         acceptsDeferredAppleDisplayGeometry = false
+        if await applyTwoVirtualDisplayLayout() { return }
         if configuration.displaySizingMode != .matchClient,
            presentedDisplayCount > 1,
            remoteDisplayRegions.count >= presentedDisplayCount {
@@ -5038,7 +5099,11 @@ public final class VNCSession {
 
         let fallbackWidth = framebufferWidth > 0 ? framebufferWidth : Int(offer.width)
         let fallbackHeight = framebufferHeight > 0 ? framebufferHeight : Int(offer.height)
+        let twoDisplaySizes = await twoVirtualDisplaySizes(from: originatingTransport)
         func displaySize(at index: Int) -> (width: Int, height: Int) {
+            if let twoDisplaySizes, twoDisplaySizes.indices.contains(index) {
+                return twoDisplaySizes[index]
+            }
             if index == 0,
                activeVideoDisplayCount == 1,
                configuration.displaySizingMode != .matchClient,
@@ -5142,6 +5207,7 @@ public final class VNCSession {
             secondManager.onFrameGeometryChange = { [weak self] geometry in
                 Task { @MainActor [weak self] in
                     guard let self else { return }
+                    if await self.applyTwoVirtualDisplayLayout() { return }
                     self.secondaryVideoBandRenderer.setScreenSize(
                         width: geometry.width,
                         height: geometry.height)

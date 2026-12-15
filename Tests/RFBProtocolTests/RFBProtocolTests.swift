@@ -922,9 +922,9 @@ final class MessageWriterTests: XCTestCase {
             heightInMillimeters: 45.25,
             maximumPixelWidth: 3840,
             maximumPixelHeight: 2160,
-            originX: 5,
-            originY: 6,
-            identifier: 7,
+            nativeModeIndex: 5,
+            preferredModeIndex: 6,
+            rotations: 7,
             modes: [mode])
 
         let data = MessageWriter.writeAppleDisplayConfiguration(
