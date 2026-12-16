@@ -724,7 +724,7 @@ public actor TransportSession {
     private var appleMediaLTRFrameCompletionTracker =
         AppleMediaLTRFrameCompletionTracker()
     private var appleMediaLTRAcknowledgementsSinceDiagnostic = 0
-    private var appleLastKeyframeRequestNanos: UInt64 = 0
+    private var appleMediaKeyframeTargets = AppleMediaKeyframeTargets()
     /// Most recent native frame-loss report for each source. This lets the
     /// decoder confirm that its gated source corresponds to observed RTP loss.
     private var appleMediaLastFrameLossFeedback: [UInt32: AppleMediaFrameLossFeedback] = [:]
@@ -7512,7 +7512,7 @@ public actor TransportSession {
         } else {
             appleMediaRateController = nil
         }
-        appleLastKeyframeRequestNanos = 0
+        appleMediaKeyframeTargets.reset()
         appleMediaLocalSSRC = 0
 
         if transition.isReconfiguration {
@@ -7948,7 +7948,7 @@ public actor TransportSession {
         appleMediaAudioChannel = nil
         appleMediaVideoLocalSSRCs.removeAll()
         appleMediaLocalSSRC = 0
-        appleLastKeyframeRequestNanos = 0
+        appleMediaKeyframeTargets.reset()
         for task in udpReadTasks {
             task.cancel()
         }
@@ -8839,40 +8839,60 @@ public actor TransportSession {
     /// Used by the decode pipeline's recovery paths when startup, a damaged
     /// reference chain, or an asynchronous decoder failure needs a fresh IRAP.
     ///
-    /// Compound HEVC has one shared reference timeline. Apple emits its
-    /// recovery IDR on the base (lowest) remote SSRC even when RTP was lost on
-    /// a sibling band. The affected SSRC is therefore diagnostic only; sending
-    /// FIR to it leaves the shared decoder chain poisoned indefinitely.
+    /// Compound HEVC has one shared reference timeline per display. Apple
+    /// emits its recovery IDR on the display's base (lowest) remote SSRC even
+    /// when RTP was lost on a sibling band; sending FIR to the sibling leaves
+    /// the shared decoder chain poisoned indefinitely. The affected SSRC only
+    /// tells which display to repair. `display` is used when it is unknown.
     /// A light 150 ms floor guards against concurrent recovery triggers.
-    public func requestVideoKeyframe(ssrc requestedSSRC: UInt32? = nil) async {
-        guard let (ssrc, channel) = appleMediaCompoundBaseVideoSource() else { return }
+    public func requestVideoKeyframe(
+        ssrc requestedSSRC: UInt32? = nil,
+        display: Int = 0
+    ) async {
+        guard let (ssrc, channel) = appleMediaCompoundBaseVideoSource(
+            affectedSSRC: requestedSSRC,
+            display: display) else { return }
         if let requestedSSRC, requestedSSRC != ssrc {
             log.debug(
                 "Routing compound HEVC recovery from affected ssrc=0x"
                     + "\(String(requestedSSRC, radix: 16)) to base ssrc=0x"
                     + "\(String(ssrc, radix: 16))")
         }
-        let now = DispatchTime.now().uptimeNanoseconds
-        guard now &- appleLastKeyframeRequestNanos > 150_000_000 else { return }
-        appleLastKeyframeRequestNanos = now
+        guard appleMediaKeyframeTargets.claim(
+            ssrc,
+            nowNanos: DispatchTime.now().uptimeNanoseconds,
+            intervalNanos: 150_000_000) else { return }
         await sendAppleMediaKeyframeRequest(mediaSSRC: ssrc, on: channel)
     }
 
-    /// Send a keyframe request at most once per second so bursty loss doesn't
-    /// trigger a flood of IDRs.
+    /// Send each display a keyframe request at most once per second so bursty
+    /// loss doesn't trigger a flood of IDRs.
     private func requestAppleMediaKeyframeRateLimited() {
-        guard let (ssrc, channel) = appleMediaCompoundBaseVideoSource() else { return }
-        let now = DispatchTime.now().uptimeNanoseconds
-        guard now &- appleLastKeyframeRequestNanos > 1_000_000_000 else { return }
-        appleLastKeyframeRequestNanos = now
-        Task { [weak self] in
-            await self?.sendAppleMediaKeyframeRequest(mediaSSRC: ssrc, on: channel)
+        for display in 0..<max(1, appleMediaFeedbackRoutes.count) {
+            guard let (ssrc, channel) = appleMediaCompoundBaseVideoSource(
+                affectedSSRC: nil,
+                display: display),
+                  appleMediaKeyframeTargets.claim(
+                    ssrc,
+                    nowNanos: DispatchTime.now().uptimeNanoseconds,
+                    intervalNanos: 1_000_000_000) else { continue }
+            Task { [weak self] in
+                await self?.sendAppleMediaKeyframeRequest(mediaSSRC: ssrc, on: channel)
+            }
         }
     }
 
-    private func appleMediaCompoundBaseVideoSource() -> (UInt32, PosixUDPChannel)? {
-        guard let ssrc = appleMediaCompoundBaseSSRC(
-            Array(appleMediaVideoSSRCChannels.keys)),
+    private func appleMediaCompoundBaseVideoSource(
+        affectedSSRC: UInt32? = nil,
+        display: Int = 0
+    ) -> (UInt32, PosixUDPChannel)? {
+        guard let ssrc = AppleMediaKeyframeTargets.base(
+            affectedSSRC: affectedSSRC,
+            display: display,
+            sources: Array(appleMediaVideoSSRCChannels.keys),
+            displayBySSRC: appleMediaFeedbackRouteByRemoteSSRC.mapValues {
+                max(0, $0.streamIndex - 1)
+            }),
               let channel = appleMediaVideoSSRCChannels[ssrc] else {
             return nil
         }

@@ -4251,6 +4251,56 @@ public final class VNCSession {
     /// Decoder output this soon after the loss may be a frame already in flight.
     nonisolated private static let inFlightDecodeNanos: UInt64 = 50_000_000
 
+    /// Long-running decode-output watchdog, one per display. A static desktop
+    /// naturally produces no decode submissions, so silence by itself is not a
+    /// fault. If submitted pictures stop producing output, rebuild only the
+    /// public decoder and request a fresh intra picture for that display on the
+    /// existing session. It ends with the stream generation it started in.
+    nonisolated private static func superviseDecodeOutput(
+        of manager: VideoStreamManager,
+        display: Int,
+        decodedBands: DecodedBandTracker,
+        transport: TransportSession,
+        queue: DispatchQueue,
+        log: VNCLogger
+    ) {
+        let streamGeneration = manager.decodeProgress.streamGeneration
+        Task { [weak transport, weak manager] in
+            var detector = DecodeOutputStallDetector()
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(250))
+                guard let transport,
+                      let m = manager,
+                      m.isStreamActive else { return }
+                let progress = m.decodeProgress
+                guard progress.streamGeneration == streamGeneration else { return }
+                // Loss recovery deliberately withholds dependent compound
+                // pictures until the base IDR. Rebuilding the decoder here
+                // races the FIR loop and discards every recovery picture.
+                if m.hasGatedBands {
+                    detector = DecodeOutputStallDetector()
+                    continue
+                }
+                if detector.observe(
+                    submittedFrameCount: progress.submittedFrameCount,
+                    deliveredFrameCount: decodedBands.frameCount,
+                    nowNanos: DispatchTime.now().uptimeNanoseconds
+                ) {
+                    log.warning("Decode-output stall on display \(display + 1) while compressed "
+                        + "frames continue; rebuilding decoder in media session")
+                    queue.async { [transport, m] in
+                        guard m.recoverDecoderAfterOutputStall() else {
+                            return
+                        }
+                        Task { [transport] in
+                            await transport.requestVideoKeyframe(display: display)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Whether a loss still needs a keyframe after the repair grace period.
     nonisolated private static func needsLossKeyframe(
         manager: VideoStreamManager?,
@@ -5360,47 +5410,14 @@ public final class VNCSession {
             }
         }
 
-        // Long-running decode-output watchdog. A static desktop naturally
-        // produces no decode submissions, so silence by itself is not a fault.
-        // If submitted pictures stop producing output, rebuild only the public
-        // decoder and request a fresh intra picture on the existing session.
         if let transport = transportSession {
-            let watchdogManager = manager
-            let log = logger
-            let recoveryQueue = mediaQueue
-            Task { [weak transport, weak watchdogManager] in
-                var detector = DecodeOutputStallDetector()
-                while !Task.isCancelled {
-                    try? await Task.sleep(for: .milliseconds(250))
-                    guard let transport,
-                          let m = watchdogManager,
-                          m.isStreamActive else { return }
-                    let progress = m.decodeProgress
-                    guard progress.streamGeneration == streamGeneration else { return }
-                    // Loss recovery deliberately withholds dependent compound
-                    // pictures until the base IDR. Rebuilding the decoder here
-                    // races the FIR loop and discards every recovery picture.
-                    if m.hasGatedBands {
-                        detector = DecodeOutputStallDetector()
-                        continue
-                    }
-                    if detector.observe(
-                        submittedFrameCount: progress.submittedFrameCount,
-                        deliveredFrameCount: decodedBands.frameCount,
-                        nowNanos: DispatchTime.now().uptimeNanoseconds
-                    ) {
-                        log.warning("Decode-output stall while compressed frames continue; "
-                            + "rebuilding decoder in media session")
-                        recoveryQueue.async { [transport, m] in
-                            guard m.recoverDecoderAfterOutputStall() else {
-                                return
-                            }
-                            Task { [transport] in
-                                await transport.requestVideoKeyframe()
-                            }
-                        }
-                    }
-                }
+            Self.superviseDecodeOutput(
+                of: manager, display: 0, decodedBands: decodedBands,
+                transport: transport, queue: mediaQueue, log: logger)
+            if let secondaryManager, let secondaryDecodedBands {
+                Self.superviseDecodeOutput(
+                    of: secondaryManager, display: 1, decodedBands: secondaryDecodedBands,
+                    transport: transport, queue: mediaQueue, log: logger)
             }
         }
 
@@ -5616,14 +5633,14 @@ public final class VNCSession {
                     guard await Self.needsLossKeyframe(
                         manager: secondaryManager,
                         lossNanos: lossNanos) else { return }
-                    await transport.requestVideoKeyframe(ssrc: ssrc)
+                    await transport.requestVideoKeyframe(ssrc: ssrc, display: 1)
                 }
             }
             secondaryManager?.onDecoderFailure = { [weak transport, weak secondaryManager] failure in
                 guard let transport, let secondaryManager else { return }
                 queue.async {
                     _ = secondaryManager.recoverDecoderInSession()
-                    Task { await transport.requestVideoKeyframe(ssrc: failure.ssrc) }
+                    Task { await transport.requestVideoKeyframe(ssrc: failure.ssrc, display: 1) }
                 }
             }
             if let playbackSynchronizer {
