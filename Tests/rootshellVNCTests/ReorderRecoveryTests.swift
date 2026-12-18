@@ -172,6 +172,46 @@ final class ReorderRecoveryTests: XCTestCase {
         XCTAssertTrue(manager.shouldDecodeVCL(nalType: 1, ssrc: 11))
     }
 
+    func testQueuedRecoveryExpiresWhenIDRDecodesEvenIfLossRelatches() throws {
+        let manager = VideoStreamManager()
+        manager.irapGateEnabled = true
+        manager.startStream(streamID: 1, width: 1920, height: 1080) { _, _ in }
+        defer { manager.stopStream() }
+        manager.installCompoundRecoveryGateForTesting(sources: [10, 11])
+        let queued = try XCTUnwrap(manager.gatedRecovery)
+
+        // Decoder output arrives while the operation is waiting on the media queue.
+        let pts = CMTime(value: 12_000, timescale: 90_000)
+        XCTAssertTrue(manager.armRecoveryIDRForTesting(presentationTime: pts))
+        XCTAssertTrue(manager.completeRecoveryIDROutputForTesting(presentationTime: pts))
+        XCTAssertFalse(manager.prepareGatedRecovery(queued, rebuildDecoder: true))
+        XCTAssertFalse(manager.hasGatedBands)
+
+        manager.installCompoundRecoveryGateForTesting(sources: [10, 11])
+        XCTAssertFalse(manager.prepareGatedRecovery(queued, rebuildDecoder: false))
+        let current = try XCTUnwrap(manager.gatedRecovery)
+        XCTAssertTrue(manager.prepareGatedRecovery(current, rebuildDecoder: false))
+    }
+
+    func testQueuedRecoveryExpiresAcrossMediaAndStreamReplacement() throws {
+        let manager = VideoStreamManager()
+        manager.irapGateEnabled = true
+        manager.startStream(streamID: 1, width: 1920, height: 1080) { _, _ in }
+        defer { manager.stopStream() }
+        manager.installCompoundRecoveryGateForTesting(sources: [10])
+        let queued = try XCTUnwrap(manager.gatedRecovery)
+
+        manager.prepareForStreamReconfiguration(mediaGeneration: 2)
+        manager.installCompoundRecoveryGateForTesting(sources: [10])
+        XCTAssertFalse(manager.prepareGatedRecovery(queued, rebuildDecoder: true))
+
+        // A replacement stream starts at media generation one again.
+        manager.startStream(streamID: 2, width: 1920, height: 1080) { _, _ in }
+        manager.installCompoundRecoveryGateForTesting(sources: [10])
+        XCTAssertFalse(manager.prepareGatedRecovery(queued, rebuildDecoder: false))
+        XCTAssertTrue(manager.hasGatedBands)
+    }
+
     func testRecoveryOrderResetKeepsInFlightRecoveryIDRArmed() {
         let manager = VideoStreamManager()
         manager.irapGateEnabled = true

@@ -2,6 +2,8 @@ import Foundation
 import RFBProtocol
 import XCTest
 @testable import RFBTransport
+@testable import RFBRendering
+@testable import rootshellVNC
 
 /// Two virtual displays in High Performance, against a scripted Mac.
 final class AppleTwoVirtualDisplaysSessionTests: XCTestCase {
@@ -56,6 +58,60 @@ final class AppleTwoVirtualDisplaysSessionTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(10))
         }
         XCTAssertEqual(Set(routed.values), [0, 1])
+        await mac.session.disconnect()
+    }
+
+    private static func connectedMacWithVideoSources() async throws -> ScriptedHighPerformanceMac {
+        let mac = await ScriptedHighPerformanceMac(displayCount: 2)
+        try await mac.session.connect()
+        try await mac.announce([Self.left, Self.right])
+        try await mac.runMediaGeneration(displays: 2)
+        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        while await mac.session.videoSourceCount < 2, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let receivers = await mac.session.videoSourceReceiverIndexes
+        XCTAssertEqual(receivers, [1, 2])
+        return mac
+    }
+
+    func testForegroundRefreshRequestsBothVideoSockets() async throws {
+        let mac = try await Self.connectedMacWithVideoSources()
+        await mac.session.noteAppleMediaInterruption()
+        await mac.session.requestVideoKeyframesForAllDisplays()
+        XCTAssertEqual(mac.takeKeyframeRequests(), [0, 1])
+        await mac.session.disconnect()
+    }
+
+    @MainActor
+    func testSecondaryGateRetriesOnItsOwnSocketWithoutAnotherLossCallback() async throws {
+        let mac = try await Self.connectedMacWithVideoSources()
+        let primary = VideoStreamManager()
+        let secondary = VideoStreamManager()
+        for manager in [primary, secondary] {
+            manager.irapGateEnabled = true
+            manager.startStream(streamID: 1, width: 3840, height: 2160) { _, _ in }
+        }
+        defer {
+            primary.stopStream()
+            secondary.stopStream()
+        }
+        let viewer = VNCSession()
+        _ = viewer.superviseVideoLoss(
+            primary: primary, secondary: secondary, transport: mac.session)
+        // Latch the gate without firing onLossDetected. Only the persistent
+        // supervisor can request a picture, and the Mac never supplies one.
+        secondary.installCompoundRecoveryGateForTesting(sources: [0x1002])
+        XCTAssertTrue(secondary.hasGatedBands)
+        XCTAssertFalse(primary.hasGatedBands)
+
+        var requests: [Int] = []
+        let retryDeadline = ContinuousClock.now.advanced(by: .seconds(8))
+        while requests.count < 2, ContinuousClock.now < retryDeadline {
+            try await Task.sleep(for: .milliseconds(50))
+            requests.append(contentsOf: mac.takeKeyframeRequests())
+        }
+        XCTAssertEqual(requests, [1, 1])
         await mac.session.disconnect()
     }
 

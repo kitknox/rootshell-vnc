@@ -127,6 +127,28 @@ final class PointerOriginTests: XCTestCase {
         }
     }
 
+    func testDisplayLayoutBeforeOfferSetsCanvasWithoutCodedGeometry() async {
+        let session = VNCSession(configuration: VNCConfiguration(
+            videoQualityMode: .adaptive, displayMode: .twoVirtualDisplays))
+        await session.handleServerInit(ServerInit(
+            framebufferWidth: 640, framebufferHeight: 480,
+            pixelFormat: .bgra8888, name: "Mac"))
+        await session.updateRemoteDisplayRegions([
+            AppleDisplayInfo(displayIndex: 1, originX: 0, originY: 0,
+                             width: 800, height: 600, flags: 0),
+            AppleDisplayInfo(displayIndex: 2, originX: 800, originY: 0,
+                             width: 1024, height: 768, flags: 0),
+        ])
+        XCTAssertEqual(session.framebufferWidth, 640)
+
+        await session.activateVideoDisplays(offeredCount: 2)
+
+        XCTAssertEqual(session.framebufferWidth, 1824)
+        XCTAssertEqual(session.framebufferHeight, 768)
+        XCTAssertEqual(session.videoBandRenderer.screenWidth, 800)
+        XCTAssertEqual(session.secondaryVideoBandRenderer.screenWidth, 1024)
+    }
+
     /// With displays of different sizes the pointer must use the canvas the
     /// picture uses, not two times the first display.
     func testTwoVirtualDisplaysOfDifferentSizesShareOneCanvas() async {
@@ -134,8 +156,7 @@ final class PointerOriginTests: XCTestCase {
             videoQualityMode: .adaptive,
             displaySizingMode: .matchClient,
             displayMode: .twoVirtualDisplays))
-        session.isHighPerformanceMode = true
-        session.activeVideoDisplayCount = 2
+        await session.activateVideoDisplays(offeredCount: 2)
         await session.updateRemoteDisplayRegions([
             AppleDisplayInfo(
                 displayIndex: 10, originX: 0, originY: 0,
@@ -168,8 +189,7 @@ final class PointerOriginTests: XCTestCase {
             videoQualityMode: .adaptive,
             displaySizingMode: .matchClient,
             displayMode: .twoVirtualDisplays))
-        session.isHighPerformanceMode = true
-        session.activeVideoDisplayCount = 2
+        await session.activateVideoDisplays(offeredCount: 2)
         let sizes = [(3840, 2160), (2880, 1800)]
         for first in sizes {
             for second in sizes {

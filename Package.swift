@@ -101,7 +101,10 @@ let package = Package(
         ),
         .testTarget(
             name: "RFBTransportTests",
-            dependencies: ["RFBTransport", "RFBProtocol", .product(name: "BigInt", package: "BigInt")],
+            dependencies: [
+                "RFBTransport", "RFBProtocol", "RFBRendering", "rootshellVNC",
+                .product(name: "BigInt", package: "BigInt"),
+            ],
             swiftSettings: [.swiftLanguageMode(.v6)]
         ),
         .testTarget(

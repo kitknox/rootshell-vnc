@@ -8865,6 +8865,13 @@ public actor TransportSession {
         await sendAppleMediaKeyframeRequest(mediaSSRC: ssrc, on: channel)
     }
 
+    /// A static display may send no more packets after a foreground resume.
+    package func requestVideoKeyframesForAllDisplays() async {
+        for route in appleMediaFeedbackRoutes {
+            await requestVideoKeyframe(display: route.streamIndex - 1)
+        }
+    }
+
     /// Send each display a keyframe request at most once per second so bursty
     /// loss doesn't trigger a flood of IDRs.
     private func requestAppleMediaKeyframeRateLimited() {

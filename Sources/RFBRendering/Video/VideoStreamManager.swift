@@ -224,6 +224,7 @@ public final class VideoStreamManager: @unchecked Sendable {
     // poisoned even though later packet assembly is valid.
     private var seenVideoSSRCs: Set<UInt32> = []
     private var awaitingIRAP: Set<UInt32> = []
+    private var gateGeneration: UInt64 = 0
     /// Recovery is complete only after VideoToolbox outputs the submitted IDR.
     /// Clearing the gate when type 20 is merely parsed lets dependent pictures
     /// poison the old reference chain if that IDR later fails asynchronously.
@@ -315,6 +316,27 @@ public final class VideoStreamManager: @unchecked Sendable {
         var s = lossStats
         s.gatedBandCount = awaitingIRAP.count
         return s
+    }
+
+    /// A gate can clear and latch again within one media generation.
+    package struct GatedRecovery: Sendable, Equatable {
+        package let streamGeneration: UInt64
+        fileprivate let mediaGeneration: UInt64
+        fileprivate let gateGeneration: UInt64
+    }
+
+    package var gatedRecovery: GatedRecovery? {
+        lock.lock()
+        defer { lock.unlock() }
+        return gatedRecoveryLocked
+    }
+
+    private var gatedRecoveryLocked: GatedRecovery? {
+        guard _isActive, irapGateEnabled, !awaitingIRAP.isEmpty else { return nil }
+        return GatedRecovery(
+            streamGeneration: streamGeneration,
+            mediaGeneration: mediaGeneration,
+            gateGeneration: gateGeneration)
     }
 
     /// True while dependent pictures are withheld pending a recovery IDR.
@@ -876,6 +898,7 @@ public final class VideoStreamManager: @unchecked Sendable {
         let fresh: Bool
         if irapGateEnabled {
             fresh = awaitingIRAP.isEmpty
+            if fresh { gateGeneration &+= 1 }
             // Compound tiles share one decoding-reference timeline. The server sends
             // the recovery IDR on the base SSRC even when a sibling lost RTP,
             // so stop every dependent tile until that global reset arrives.
@@ -1006,15 +1029,30 @@ public final class VideoStreamManager: @unchecked Sendable {
         rebuildDecoderInSession(requireLatchedFailure: false)
     }
 
-    /// Apply the no-video-displayed fail-safe after sending FIR: discard
+    /// Called on the serial media queue. Check ownership under the decoder
+    /// lock at each mutation, since output callbacks can clear the gate and
+    /// rebuilding releases the lock while draining the old decoder.
+    package func prepareGatedRecovery(_ expected: GatedRecovery, rebuildDecoder: Bool) -> Bool {
+        if rebuildDecoder {
+            // A rebuild on cooldown still permits a FIR for the current gate.
+            _ = rebuildDecoderInSession(requireLatchedFailure: false, expectedGate: expected)
+        }
+        return resetExpectedDecodingOrderForRecovery(expectedGate: expected)
+    }
+
+    /// Apply the no-video-displayed fail-safe before sending FIR: discard
     /// receiver-side partial assembly and choose a fresh compound DON
     /// origin from the recovery picture. Parameter sets and the working public
     /// VideoToolbox session remain intact.
     public func resetExpectedDecodingOrderForRecovery() {
+        _ = resetExpectedDecodingOrderForRecovery(expectedGate: nil)
+    }
+
+    private func resetExpectedDecodingOrderForRecovery(expectedGate: GatedRecovery?) -> Bool {
         lock.lock()
-        guard _isActive else {
+        guard _isActive, expectedGate == nil || gatedRecoveryLocked == expectedGate else {
             lock.unlock()
-            return
+            return false
         }
         demuxer.reset()
         donReorderBuffer.reset()
@@ -1027,6 +1065,7 @@ public final class VideoStreamManager: @unchecked Sendable {
         // full extra recovery cycle. Decoder-retirement paths still clear it.
         lock.unlock()
         log.warning("Reset expected HEVC decoding order while awaiting recovery IDR")
+        return true
     }
 
     /// Allow the first packet after foregrounding to establish a forward
@@ -1282,7 +1321,10 @@ public final class VideoStreamManager: @unchecked Sendable {
         isDecoderRecoveryPending
     }
 
-    private func rebuildDecoderInSession(requireLatchedFailure: Bool) -> Bool {
+    private func rebuildDecoderInSession(
+        requireLatchedFailure: Bool,
+        expectedGate: GatedRecovery? = nil
+    ) -> Bool {
         let oldDecoder: HEVCDecoder
         let replacement: HEVCDecoder
         let generation: UInt64
@@ -1293,6 +1335,7 @@ public final class VideoStreamManager: @unchecked Sendable {
 
         lock.lock()
         guard _isActive,
+              expectedGate == nil || gatedRecoveryLocked == expectedGate,
               (!requireLatchedFailure || decoderFailureLatch.hasFailed),
               let currentDecoder = decoder,
               let callback = frameCallback,
