@@ -15,6 +15,47 @@ final class AppleMediaFeedbackTests: XCTestCase {
         XCTAssertNil(appleMediaCompoundBaseSSRC([]))
     }
 
+    /// Two displays as a Mac sent them: the first display's sources have the
+    /// higher numbers. Its keyframe request must not go to the second display.
+    func testKeyframeRequestGoesToTheDisplayThatLostVideo() {
+        let first: [UInt32] = [0xf0d5_6cf5, 0xf0d5_6cf6, 0xf0d5_6cf7, 0xf0d5_6cf8]
+        let second: [UInt32] = [0x9971_a941, 0x9971_a942, 0x9971_a943, 0x9971_a944]
+        var displays: [UInt32: Int] = [:]
+        for ssrc in first { displays[ssrc] = 0 }
+        for ssrc in second { displays[ssrc] = 1 }
+        func base(_ affected: UInt32?, display: Int = 0) -> UInt32? {
+            AppleMediaKeyframeTargets.base(
+                affectedSSRC: affected, display: display,
+                sources: second + first, displayBySSRC: displays)
+        }
+        for ssrc in first { XCTAssertEqual(base(ssrc), first[0]) }
+        for ssrc in second { XCTAssertEqual(base(ssrc), second[0]) }
+        XCTAssertEqual(base(nil, display: 0), first[0])
+        XCTAssertEqual(base(nil, display: 1), second[0])
+        XCTAssertEqual(base(first[2], display: 1), first[0], "the source decides, not the default")
+    }
+
+    func testKeyframeRequestForOneDisplayOrNoVideoYet() {
+        let sources: [UInt32] = [0x22, 0x20, 0x21]
+        func base(_ display: Int, _ displays: [UInt32: Int]) -> UInt32? {
+            AppleMediaKeyframeTargets.base(
+                affectedSSRC: 0x22, display: display, sources: sources, displayBySSRC: displays)
+        }
+        XCTAssertEqual(base(0, [0x20: 0, 0x21: 0, 0x22: 0]), 0x20)
+        XCTAssertEqual(base(0, [:]), 0x20, "a source without a known display is display zero")
+        XCTAssertNil(base(1, [:]), "the second display has sent nothing: do not ask the first")
+    }
+
+    func testKeyframeIntervalIsPerDisplay() {
+        var targets = AppleMediaKeyframeTargets()
+        XCTAssertTrue(targets.claim(1, nowNanos: 1_000, intervalNanos: 150))
+        XCTAssertTrue(targets.claim(2, nowNanos: 1_010, intervalNanos: 150), "the other display does not wait")
+        XCTAssertFalse(targets.claim(1, nowNanos: 1_150, intervalNanos: 150))
+        XCTAssertTrue(targets.claim(1, nowNanos: 1_151, intervalNanos: 150))
+        targets.reset()
+        XCTAssertTrue(targets.claim(1, nowNanos: 1_152, intervalNanos: 150))
+    }
+
     func testFrameLossFeedbackWireLayoutMatchesPSFBAFBTypeSix() {
         let packet = appleMediaFrameLossPacket(
             senderSSRC: 0x1122_3344,

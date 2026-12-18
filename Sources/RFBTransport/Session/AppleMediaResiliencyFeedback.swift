@@ -34,6 +34,39 @@ func appleMediaCompoundBaseSSRC(_ ssrcs: [UInt32]) -> UInt32? {
     ssrcs.min()
 }
 
+/// Chooses the source that gets a keyframe request. Each display is its own
+/// HEVC stream with its own base source, and the server picks the SSRCs at
+/// random: the lowest SSRC of the session can belong to the other display.
+struct AppleMediaKeyframeTargets {
+    private var lastRequestNanos: [UInt32: UInt64] = [:]
+
+    /// The base source of the display that owns `affectedSSRC`, or of
+    /// `display` when that source is unknown. A source without a known display
+    /// counts as display zero. Nil while the display has sent no video.
+    static func base(
+        affectedSSRC: UInt32?,
+        display: Int,
+        sources: [UInt32],
+        displayBySSRC: [UInt32: Int]
+    ) -> UInt32? {
+        let wanted = affectedSSRC.flatMap { displayBySSRC[$0] } ?? display
+        return appleMediaCompoundBaseSSRC(
+            sources.filter { (displayBySSRC[$0] ?? 0) == wanted })
+    }
+
+    /// Whether `base` may get a request now. The interval is per source, so a
+    /// request for one display does not hold back the other one.
+    mutating func claim(_ base: UInt32, nowNanos: UInt64, intervalNanos: UInt64) -> Bool {
+        if let last = lastRequestNanos[base], nowNanos &- last <= intervalNanos { return false }
+        lastRequestNanos[base] = nowNanos
+        return true
+    }
+
+    mutating func reset() {
+        lastRequestNanos.removeAll()
+    }
+}
+
 /// Serialize frame-loss feedback as one 24-byte RTCP PSFB packet.
 /// The caller prefixes a Receiver Report and applies SRTCP before transmission.
 func appleMediaFrameLossPacket(

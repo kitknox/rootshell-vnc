@@ -50,8 +50,8 @@ public final class VideoBandLayerRenderer {
     private var displayedBuffer: CVPixelBuffer?
     private var previousDisplayedBuffer: CVPixelBuffer?
     private var cachedFormatDescription: CMVideoFormatDescription?
-    private var screenWidth: CGFloat = 0
-    private var screenHeight: CGFloat = 0
+    private(set) var screenWidth: CGFloat = 0
+    private(set) var screenHeight: CGFloat = 0
     private var centersSinglePicture = false
     private var resetEpoch: UInt64 = 0
     private var viewBounds: CGRect = .zero

@@ -158,6 +158,13 @@ final class ScriptedHighPerformanceMac: @unchecked Sendable {
 
     // MARK: - What the client sent
 
+    /// Drain each video socket and report which displays received a FIR.
+    func takeKeyframeRequests() -> [Int] {
+        [Self.videoPort, Self.video2Port].enumerated().compactMap { index, port in
+            sockets.takeFIR(port: port) ? index : nil
+        }
+    }
+
     /// Every display request (client command 29) so far, in order.
     func displayRequests() async -> [Data] {
         let sent = [UInt8](await connection.sentBytes())
@@ -333,6 +340,17 @@ private final class MediaSockets: @unchecked Sendable {
             Darwin.send(descriptor, $0.baseAddress, $0.count, 0)
         }
         XCTAssertEqual(sent, data.count, "port \(port)")
+    }
+
+    func takeFIR(port: UInt16) -> Bool {
+        guard let descriptor = lock.withLock({ descriptors[port] }) else { return false }
+        // SRTCP leaves the first eight bytes clear. Ignore periodic feedback.
+        var header = [UInt8](repeating: 0, count: 8)
+        var found = false
+        while Darwin.recv(descriptor, &header, 8, MSG_DONTWAIT) > 0 {
+            if header.starts(with: [0x84, 0xce, 0, 4]) { found = true }
+        }
+        return found
     }
 
     func closeAll() {

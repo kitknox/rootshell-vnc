@@ -87,7 +87,8 @@ public struct VNCConfiguration: Sendable {
         case oneDisplay
         /// Show the server's physical displays as one combined desktop.
         case allDisplaysCombined
-        /// Create two client-sized virtual displays with independent streams.
+        /// Create two virtual displays with independent streams. Their size is
+        /// chosen when connecting and does not follow the window.
         case twoVirtualDisplays
 
         public var id: Self { self }

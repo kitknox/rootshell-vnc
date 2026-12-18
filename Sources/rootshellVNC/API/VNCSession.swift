@@ -8,7 +8,7 @@ import RFBRendering
 import UIKit
 #endif
 
-private actor MediaRecoveryCoordinator {
+actor MediaRecoveryCoordinator {
     private var active = false
 
     func begin() -> Bool {
@@ -844,12 +844,14 @@ public final class VNCSession {
     /// HDR can be asked for: a High Performance session with Dynamic Resolution
     /// (Match Client) on a server that has the display command, so it shows an
     /// Apple virtual display. Not with the low-bandwidth profile, whose HDR
-    /// offer the Mac leaves unanswered. The host app also checks that its own
+    /// offer the Mac leaves unanswered, and not with two virtual displays,
+    /// which are never asked for again. The host app also checks that its own
     /// screen can show HDR (EDR headroom above 1).
     public var canRequestVirtualDisplayHDR: Bool {
         connectionState.isConnected
             && isHighPerformanceMode
             && configuration.displaySizingMode == .matchClient
+            && configuration.displayMode != .twoVirtualDisplays
             && configuration.highPerformanceBandwidth != .constrained
             && serverCapabilities?.supportsServerCommand(
                 AppleServerCapabilities.displayConfigurationCommand) == true
@@ -2748,12 +2750,8 @@ public final class VNCSession {
                     + "displays=\(offer.videoStreamDisplayCount ?? 0) "
                     + "payloadBytes=\(offer.rawPayload.count)"
             )
-            isHighPerformanceMode = true
-            activeVideoDisplayCount = configuration.displaySizingMode == .matchClient
-                ? min(configuration.displayCount,
-                      offer.videoStreamDisplayCount ?? 1)
-                : 1
-            diagnostics.isHighPerformanceMode = true
+            await activateVideoDisplays(offeredCount: offer.videoStreamDisplayCount)
+            guard transportSession === transport else { return }
             await startVideoStream(offer: offer)
             await refreshHandshakeDiagnostics(from: transport)
 
@@ -2972,6 +2970,24 @@ public final class VNCSession {
         standardPipeline.updateDisplayRegions(remoteDisplayRegions)
         standardFramebufferRenderer.setCropRegion(presentedFramebufferRegion)
         applyDiscoveredRemoteMediaGeometry()
+        await applyTwoVirtualDisplayLayout()
+    }
+
+    /// Two virtual displays take their sizes from the Mac's layout. Either one
+    /// can change in the Mac's System Settings, and a tiled stream does not
+    /// report its new size, so the layout sets the canvas and both renderers.
+    /// Returns false when the session does not show two virtual displays yet.
+    @discardableResult
+    private func applyTwoVirtualDisplayLayout() async -> Bool {
+        guard isHighPerformanceMode, let pair = twoVirtualDisplayRegions else { return false }
+        let canvas = pair[0].union(pair[1])
+        await applyDesktopResizeMetadata(
+            width: UInt16(clamping: Int(canvas.width)),
+            height: UInt16(clamping: Int(canvas.height)),
+            mediaDisplaySizeOverride: (
+                width: Int(pair[0].width),
+                height: Int(pair[0].height)))
+        return true
     }
 
     /// ServerInit is the full physical desktop union, while Apple's media
@@ -3039,6 +3055,10 @@ public final class VNCSession {
 
     /// Where the click for the Login Window's password field goes.
     var loginPasswordFocusPoint: (x: UInt16, y: UInt16) {
+        // The middle of two displays is the edge between them.
+        if let first = twoVirtualDisplayRegions?.first {
+            return (UInt16(clamping: Int(first.midX)), UInt16(clamping: Int(first.midY)))
+        }
         let size = pointerIsRelativeToDisplay
             ? presentedFramebufferSize
             : CGSize(width: framebufferWidth, height: framebufferHeight)
@@ -3046,13 +3066,45 @@ public final class VNCSession {
     }
 
     var presentedFramebufferSize: CGSize {
-        presentedFramebufferRegion?.size ?? CGSize(
+        // The framebuffer can still have the size of the desktop before the
+        // two displays.
+        if let pair = twoVirtualDisplayRegions {
+            return pair[0].union(pair[1]).size
+        }
+        return presentedFramebufferRegion?.size ?? CGSize(
             width: framebufferWidth,
             height: framebufferHeight)
     }
 
+    /// The regions of the two virtual displays as the Mac announced them, moved
+    /// so that their union starts at zero. Nil unless the session shows two
+    /// virtual displays whose regions are known.
+    private var twoVirtualDisplayRegions: [CGRect]? {
+        guard configuration.displayMode == .twoVirtualDisplays,
+              max(1, activeVideoDisplayCount) == 2,
+              remoteDisplayRegions.count >= 2 else { return nil }
+        let pair = Array(remoteDisplayRegions.prefix(2))
+        let union = pair[0].union(pair[1])
+        return pair.map { $0.offsetBy(dx: -union.minX, dy: -union.minY) }
+    }
+
+    /// The pixel sizes of two virtual displays: the Mac's, never the window's.
+    /// Before the Mac announces them, the size the transport asked for.
+    private func twoVirtualDisplaySizes(
+        from transport: TransportSession?
+    ) async -> [(width: Int, height: Int)]? {
+        if let pair = twoVirtualDisplayRegions {
+            return pair.map { (Int($0.width), Int($0.height)) }
+        }
+        return await transport?.twoVirtualDisplayPixelSizes
+    }
+
     var presentedVideoDisplayRegions: [CGRect] {
         let count = max(1, activeVideoDisplayCount)
+        // Equal halves of the framebuffer only while the sizes are not known yet.
+        if let pair = twoVirtualDisplayRegions {
+            return pair
+        }
         if configuration.displaySizingMode != .matchClient,
            remoteDisplayRegions.count >= count {
             if count == 1,
@@ -3244,8 +3296,12 @@ public final class VNCSession {
             height: height,
             resizeExistingRenderer: resizeExistingRenderer)
         guard geometryChanged || mediaDisplaySizeOverride != nil else { return }
+        let twoDisplaySizes = await twoVirtualDisplaySizes(from: transportSession)
 
         func mediaDisplaySize(at index: Int) -> (width: Int, height: Int) {
+            if let twoDisplaySizes, twoDisplaySizes.indices.contains(index) {
+                return twoDisplaySizes[index]
+            }
             if let mediaDisplaySizeOverride {
                 return mediaDisplaySizeOverride
             }
@@ -3413,6 +3469,7 @@ public final class VNCSession {
               geometry.width <= Int(UInt16.max),
               geometry.height <= Int(UInt16.max) else { return }
         acceptsDeferredAppleDisplayGeometry = false
+        if await applyTwoVirtualDisplayLayout() { return }
         if configuration.displaySizingMode != .matchClient,
            presentedDisplayCount > 1,
            remoteDisplayRegions.count >= presentedDisplayCount {
@@ -4189,6 +4246,56 @@ public final class VNCSession {
     nonisolated private static let lossKeyframeGrace: Duration = .milliseconds(400)
     /// Decoder output this soon after the loss may be a frame already in flight.
     nonisolated private static let inFlightDecodeNanos: UInt64 = 50_000_000
+
+    /// Long-running decode-output watchdog, one per display. A static desktop
+    /// naturally produces no decode submissions, so silence by itself is not a
+    /// fault. If submitted pictures stop producing output, rebuild only the
+    /// public decoder and request a fresh intra picture for that display on the
+    /// existing session. It ends with the stream generation it started in.
+    nonisolated private static func superviseDecodeOutput(
+        of manager: VideoStreamManager,
+        display: Int,
+        decodedBands: DecodedBandTracker,
+        transport: TransportSession,
+        queue: DispatchQueue,
+        log: VNCLogger
+    ) {
+        let streamGeneration = manager.decodeProgress.streamGeneration
+        Task { [weak transport, weak manager] in
+            var detector = DecodeOutputStallDetector()
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(250))
+                guard let transport,
+                      let m = manager,
+                      m.isStreamActive else { return }
+                let progress = m.decodeProgress
+                guard progress.streamGeneration == streamGeneration else { return }
+                // Loss recovery deliberately withholds dependent compound
+                // pictures until the base IDR. Rebuilding the decoder here
+                // races the FIR loop and discards every recovery picture.
+                if m.hasGatedBands {
+                    detector = DecodeOutputStallDetector()
+                    continue
+                }
+                if detector.observe(
+                    submittedFrameCount: progress.submittedFrameCount,
+                    deliveredFrameCount: decodedBands.frameCount,
+                    nowNanos: DispatchTime.now().uptimeNanoseconds
+                ) {
+                    log.warning("Decode-output stall on display \(display + 1) while compressed "
+                        + "frames continue; rebuilding decoder in media session")
+                    queue.async { [transport, m] in
+                        guard m.recoverDecoderAfterOutputStall() else {
+                            return
+                        }
+                        Task { [transport] in
+                            await transport.requestVideoKeyframe(display: display)
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     /// Whether a loss still needs a keyframe after the repair grace period.
     nonisolated private static func needsLossKeyframe(
@@ -4973,7 +5080,7 @@ public final class VNCSession {
             // for a new RTP packet to initiate recovery: a static desktop may
             // not produce one. Explicitly solicit fresh state on foreground.
             if self.isHighPerformanceMode {
-                await transport.requestVideoKeyframe()
+                await transport.requestVideoKeyframesForAllDisplays()
             }
             try? await transport.requestFramebufferUpdate(incremental: false)
         }
@@ -4996,6 +5103,126 @@ public final class VNCSession {
         primaryBandCoalescer = nil
         secondaryBandCoalescer?.invalidate()
         secondaryBandCoalescer = nil
+    }
+
+    func activateVideoDisplays(offeredCount: Int?) async {
+        isHighPerformanceMode = true
+        activeVideoDisplayCount = configuration.displaySizingMode == .matchClient
+            ? min(configuration.displayCount, offeredCount ?? 1)
+            : 1
+        diagnostics.isHighPerformanceMode = true
+        // DisplayInfo2 can precede the offer. Tiled video may never report
+        // another geometry change, so commit the cached canvas now.
+        await applyTwoVirtualDisplayLayout()
+    }
+
+    /// Start one loss supervisor per decoder. Startup and generation watchdogs
+    /// use the same coordinator to serialize recovery on the shared transport.
+    func superviseVideoLoss(
+        primary manager: VideoStreamManager,
+        secondary secondaryManager: VideoStreamManager?,
+        transport: TransportSession?
+    ) -> MediaRecoveryCoordinator {
+        let recoveryCoordinator = MediaRecoveryCoordinator()
+        // onLossDetected fires only for a fresh gate. If the recovery picture
+        // is lost, the supervisor must retry without another callback.
+        let decoders = [manager, secondaryManager].compactMap { $0 }
+        for (display, recoveryManager) in decoders.enumerated() {
+            guard let transport else {
+                recoveryManager.onLossDetected = nil
+                continue
+            }
+            let otherManager = display == 0 ? secondaryManager : manager
+            let generation = recoveryManager.decodeProgress.streamGeneration
+            let log = logger
+            let recoveryQueue = mediaQueue
+            recoveryManager.onLossDetected = {
+                [weak transport, weak recoveryManager] ssrc in
+                guard let transport else { return }
+                let lossNanos = DispatchTime.now().uptimeNanoseconds
+                Task { [transport] in
+                    // By the time the demuxer sees a sequence gap, transport
+                    // retransmission has already failed. Frame-loss feedback
+                    // lets the server repair from a long-term reference; a
+                    // keyframe (a full IDR) follows only if nothing decodes.
+                    guard await Self.needsLossKeyframe(
+                        manager: recoveryManager,
+                        lossNanos: lossNanos) else { return }
+                    await transport.requestVideoKeyframe(ssrc: ssrc, display: display)
+                    if !(await transport.hasObservedVideoLossFeedback(ssrc: ssrc)) {
+                        log.warning("Compressed stream gated without a matching "
+                            + "observed RTP loss report")
+                    }
+                }
+            }
+            Task { [weak transport, weak recoveryManager, weak otherManager] in
+                var escalator = GatedRecoveryEscalator()
+                var episode: VideoStreamManager.GatedRecovery?
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .milliseconds(250))
+                    guard let transport,
+                          let m = recoveryManager,
+                          m.isStreamActive else { return }
+                    guard m.decodeProgress.streamGeneration == generation else { return }
+                    guard let gate = m.gatedRecovery else {
+                        if episode != nil {
+                            // Keep completion pending even if the other gate opens
+                            // and clears entirely between its supervisor's ticks.
+                            guard otherManager?.hasGatedBands != true else { continue }
+                            episode = nil
+                            await transport.noteVideoRecoveryComplete()
+                            log.info("Recovery gate cleared; capacity restores via normal ramp")
+                        }
+                        continue
+                    }
+                    guard gate.streamGeneration == generation else { return }
+                    if episode != gate {
+                        episode = gate
+                        escalator = GatedRecoveryEscalator()
+                    }
+                    let ready = await transport.isReadyForVideoKeyframeRecovery(displayGated: true)
+                    let action = escalator.observe(
+                        gated: true,
+                        readyForKeyframe: ready,
+                        nowNanos: DispatchTime.now().uptimeNanoseconds)
+                    guard action != .none else { continue }
+                    // A busy coordinator (startup watchdog mid-FIR) is not a
+                    // failure; the uncommitted action is re-offered next tick.
+                    guard await recoveryCoordinator.begin() else { continue }
+                    switch action {
+                    case .backoffThenFIR, .rebuildDecoderAndFIR:
+                        // Step the advertised bitrate down and give the server
+                        // one RCTL interval to apply it, so the retry IDR is
+                        // smaller than the burst that was just shredded.
+                        await transport.applyVideoRecoveryBackoff()
+                        try? await Task.sleep(for: .milliseconds(250))
+                    case .none, .requestFIR:
+                        break
+                    }
+                    let rebuild = action == .rebuildDecoderAndFIR
+                    let prepared = await withCheckedContinuation { continuation in
+                        recoveryQueue.async {
+                            continuation.resume(returning: m.prepareGatedRecovery(
+                                gate, rebuildDecoder: rebuild))
+                        }
+                    }
+                    guard prepared, m.gatedRecovery == gate else {
+                        await recoveryCoordinator.finish()
+                        continue
+                    }
+                    let actionNanos = DispatchTime.now().uptimeNanoseconds
+                    if rebuild {
+                        escalator.noteDecoderRebuilt(nowNanos: actionNanos)
+                    }
+                    escalator.noteFIRRequested(nowNanos: actionNanos)
+                    log.warning("No video displayed after RTP loss; applying native FIR "
+                        + "fail-safe (attempt \(escalator.firAttempts))")
+                    await transport.requestVideoKeyframe(display: display)
+                    await recoveryCoordinator.finish()
+                }
+            }
+        }
+        return recoveryCoordinator
     }
 
     private func startVideoStream(offer: AppleMediaStreamOffer) async {
@@ -5038,7 +5265,11 @@ public final class VNCSession {
 
         let fallbackWidth = framebufferWidth > 0 ? framebufferWidth : Int(offer.width)
         let fallbackHeight = framebufferHeight > 0 ? framebufferHeight : Int(offer.height)
+        let twoDisplaySizes = await twoVirtualDisplaySizes(from: originatingTransport)
         func displaySize(at index: Int) -> (width: Int, height: Int) {
+            if let twoDisplaySizes, twoDisplaySizes.indices.contains(index) {
+                return twoDisplaySizes[index]
+            }
             if index == 0,
                activeVideoDisplayCount == 1,
                configuration.displaySizingMode != .matchClient,
@@ -5142,6 +5373,7 @@ public final class VNCSession {
             secondManager.onFrameGeometryChange = { [weak self] geometry in
                 Task { @MainActor [weak self] in
                     guard let self else { return }
+                    if await self.applyTwoVirtualDisplayLayout() { return }
                     self.secondaryVideoBandRenderer.setScreenSize(
                         width: geometry.width,
                         height: geometry.height)
@@ -5177,7 +5409,8 @@ public final class VNCSession {
         // own per-generation watchdog. Checking `streamGeneration` alone lets
         // this watchdog act on a stream that a successor already owns.
         let startingMediaGeneration = manager.currentMediaGeneration
-        let recoveryCoordinator = MediaRecoveryCoordinator()
+        let recoveryCoordinator = superviseVideoLoss(
+            primary: manager, secondary: secondaryManager, transport: transportSession)
 
         // Startup liveness watchdog. Recovery stays in the negotiated media
         // protocol first (FIR for a fresh intra picture); if the bootstrap is
@@ -5294,153 +5527,15 @@ public final class VNCSession {
             }
         }
 
-        // Long-running decode-output watchdog. A static desktop naturally
-        // produces no decode submissions, so silence by itself is not a fault.
-        // If submitted pictures stop producing output, rebuild only the public
-        // decoder and request a fresh intra picture on the existing session.
         if let transport = transportSession {
-            let watchdogManager = manager
-            let log = logger
-            let recoveryQueue = mediaQueue
-            Task { [weak transport, weak watchdogManager] in
-                var detector = DecodeOutputStallDetector()
-                while !Task.isCancelled {
-                    try? await Task.sleep(for: .milliseconds(250))
-                    guard let transport,
-                          let m = watchdogManager,
-                          m.isStreamActive else { return }
-                    let progress = m.decodeProgress
-                    guard progress.streamGeneration == streamGeneration else { return }
-                    // Loss recovery deliberately withholds dependent compound
-                    // pictures until the base IDR. Rebuilding the decoder here
-                    // races the FIR loop and discards every recovery picture.
-                    if m.hasGatedBands {
-                        detector = DecodeOutputStallDetector()
-                        continue
-                    }
-                    if detector.observe(
-                        submittedFrameCount: progress.submittedFrameCount,
-                        deliveredFrameCount: decodedBands.frameCount,
-                        nowNanos: DispatchTime.now().uptimeNanoseconds
-                    ) {
-                        log.warning("Decode-output stall while compressed frames continue; "
-                            + "rebuilding decoder in media session")
-                        recoveryQueue.async { [transport, m] in
-                            guard m.recoverDecoderAfterOutputStall() else {
-                                return
-                            }
-                            Task { [transport] in
-                                await transport.requestVideoKeyframe()
-                            }
-                        }
-                    }
-                }
+            Self.superviseDecodeOutput(
+                of: manager, display: 0, decodedBands: decodedBands,
+                transport: transport, queue: mediaQueue, log: logger)
+            if let secondaryManager, let secondaryDecodedBands {
+                Self.superviseDecodeOutput(
+                    of: secondaryManager, display: 1, decodedBands: secondaryDecodedBands,
+                    transport: transport, queue: mediaQueue, log: logger)
             }
-        }
-
-        // Transport-confirmed RTP loss sends native AFB type-6 feedback before
-        // releasing the post-gap packet. If no video is displayed afterwards,
-        // The media fail-safe escalates to PSFB FIR and resets expected
-        // decoding order. A persistent supervisor keyed off the gate state
-        // mirrors that two-stage behavior. It must not be an event-driven
-        // task: markLossLocked only fires onLossDetected for a *fresh* latch,
-        // so a per-event task that exits with the gate still latched could
-        // never be restarted and the display stayed frozen forever.
-        if let transport = transportSession {
-            let recoveryManager = manager
-            let log = logger
-            let recoveryQueue = mediaQueue
-            let latestLossSSRC = LatestLossSSRC()
-            manager.onLossDetected = {
-                [weak transport, weak recoveryManager, latestLossSSRC] ssrc in
-                latestLossSSRC.record(ssrc)
-                guard let transport else { return }
-                let lossNanos = DispatchTime.now().uptimeNanoseconds
-                Task { [transport] in
-                    // By the time the demuxer sees a sequence gap, transport
-                    // retransmission has already failed. Frame-loss feedback
-                    // lets the server repair from a long-term reference; a
-                    // keyframe (a full IDR) follows only if nothing decodes.
-                    guard await Self.needsLossKeyframe(
-                        manager: recoveryManager,
-                        lossNanos: lossNanos) else { return }
-                    await transport.requestVideoKeyframe(ssrc: ssrc)
-                    if !(await transport.hasObservedVideoLossFeedback(ssrc: ssrc)) {
-                        log.warning("Compressed stream gated without a matching "
-                            + "observed RTP loss report")
-                    }
-                }
-            }
-            Task { [weak transport, weak recoveryManager, recoveryCoordinator, latestLossSSRC] in
-                var escalator = GatedRecoveryEscalator()
-                var episodeActive = false
-                while !Task.isCancelled {
-                    try? await Task.sleep(for: .milliseconds(250))
-                    guard let transport,
-                          let m = recoveryManager,
-                          m.isStreamActive else { return }
-                    guard m.decodeProgress.streamGeneration == streamGeneration else { return }
-                    guard m.hasGatedBands else {
-                        // Steady state costs one lock acquisition; skip the
-                        // transport actor hop entirely while healthy.
-                        if episodeActive {
-                            episodeActive = false
-                            escalator = GatedRecoveryEscalator()
-                            await transport.noteVideoRecoveryComplete()
-                            log.info("Recovery gate cleared; capacity restores via normal ramp")
-                        }
-                        continue
-                    }
-                    episodeActive = true
-                    let ready = await transport.isReadyForVideoKeyframeRecovery(displayGated: true)
-                    let action = escalator.observe(
-                        gated: true,
-                        readyForKeyframe: ready,
-                        nowNanos: DispatchTime.now().uptimeNanoseconds)
-                    guard action != .none else { continue }
-                    // A busy coordinator (startup watchdog mid-FIR) is not a
-                    // failure; the uncommitted action is re-offered next tick.
-                    guard await recoveryCoordinator.begin() else { continue }
-                    let actionNanos = DispatchTime.now().uptimeNanoseconds
-                    if action == .rebuildDecoderAndFIR {
-                        escalator.noteDecoderRebuilt(nowNanos: actionNanos)
-                    }
-                    escalator.noteFIRRequested(nowNanos: actionNanos)
-
-                    switch action {
-                    case .backoffThenFIR, .rebuildDecoderAndFIR:
-                        // Step the advertised bitrate down and give the server
-                        // one RCTL interval to apply it, so the retry IDR is
-                        // smaller than the burst that was just shredded.
-                        await transport.applyVideoRecoveryBackoff()
-                        try? await Task.sleep(for: .milliseconds(250))
-                    case .none, .requestFIR:
-                        break
-                    }
-                    if action == .rebuildDecoderAndFIR {
-                        log.warning("Recovery gate persisted through FIR retries; "
-                            + "rebuilding decoder in media session")
-                        await withCheckedContinuation { continuation in
-                            recoveryQueue.async {
-                                _ = m.recoverDecoderAfterOutputStall()
-                                continuation.resume()
-                            }
-                        }
-                    }
-                    log.warning("No video displayed after RTP loss; applying native FIR "
-                        + "fail-safe (attempt \(escalator.firAttempts))")
-                    await withCheckedContinuation { continuation in
-                        recoveryQueue.async {
-                            m.resetExpectedDecodingOrderForRecovery()
-                            continuation.resume()
-                        }
-                    }
-                    await transport.requestVideoKeyframe(ssrc: latestLossSSRC.take())
-                    await recoveryCoordinator.finish()
-                }
-            }
-        } else {
-            manager.onLossDetected = nil
         }
 
         // VideoToolbox can accept a damaged sample synchronously and report its
@@ -5543,21 +5638,11 @@ public final class VNCSession {
                         streamGeneration: secondaryStreamGeneration)
                 }
             }
-            secondaryManager?.onLossDetected = { [weak transport, weak secondaryManager] ssrc in
-                guard let transport else { return }
-                let lossNanos = DispatchTime.now().uptimeNanoseconds
-                Task {
-                    guard await Self.needsLossKeyframe(
-                        manager: secondaryManager,
-                        lossNanos: lossNanos) else { return }
-                    await transport.requestVideoKeyframe(ssrc: ssrc)
-                }
-            }
             secondaryManager?.onDecoderFailure = { [weak transport, weak secondaryManager] failure in
                 guard let transport, let secondaryManager else { return }
                 queue.async {
                     _ = secondaryManager.recoverDecoderInSession()
-                    Task { await transport.requestVideoKeyframe(ssrc: failure.ssrc) }
+                    Task { await transport.requestVideoKeyframe(ssrc: failure.ssrc, display: 1) }
                 }
             }
             if let playbackSynchronizer {
@@ -5996,30 +6081,6 @@ struct GatedRecoveryEscalator {
     mutating func noteDecoderRebuilt(nowNanos: UInt64) {
         lastRebuildNanos = nowNanos
         firAttempts = 0
-    }
-}
-
-/// Latest loss-affected SSRC handed from the media queue to the recovery
-/// supervisor. The recovery gate is global and the server sends its recovery
-/// IDR on the base SSRC, so the value is advisory: transport always routes FIR
-/// to the base video channel while retaining this value for diagnostics.
-final class LatestLossSSRC: @unchecked Sendable {
-    private let lock = NSLock()
-    private var value: UInt32?
-
-    func record(_ ssrc: UInt32?) {
-        guard let ssrc else { return }
-        lock.lock()
-        value = ssrc
-        lock.unlock()
-    }
-
-    func take() -> UInt32? {
-        lock.lock()
-        defer { lock.unlock() }
-        let taken = value
-        value = nil
-        return taken
     }
 }
 
