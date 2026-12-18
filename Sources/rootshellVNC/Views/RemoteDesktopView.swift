@@ -102,6 +102,8 @@ public struct RemoteDesktopView: View {
     private var screenPlaceholder: AnyView?
     /// The host shows the HUD's items in its own menu (the Mac menu bar). Off by default.
     private var hidesHUD = false
+    /// With two video displays, show only this one (0 or 1). Nil shows all.
+    private var videoDisplayIndex: Int?
     private var desktopControls: VNCDesktopControls?
     #if canImport(UIKit)
     private var hudAccessory: HUDAccessory?
@@ -210,6 +212,33 @@ public struct RemoteDesktopView: View {
         return copy
     }
 
+    /// Shows one of the two video displays of a High Performance session (0 or
+    /// 1), so each display can have its own view. Pointer positions are
+    /// relative to that display. Nil, the default, shows all displays in one
+    /// view.
+    ///
+    /// The video layer of a display can be in one view only, so two views of
+    /// one session must show different displays. Until the session has two
+    /// video displays, display 0 shows the whole desktop and display 1 is black.
+    public func showsVideoDisplay(_ index: Int?) -> Self {
+        var copy = self
+        copy.videoDisplayIndex = index
+        return copy
+    }
+
+    /// The rectangle of the shown display in framebuffer pixels. Nil when this
+    /// view shows all displays, or the session does not have two yet.
+    private var shownVideoDisplayRegion: CGRect? {
+        videoDisplayIndex.flatMap { session.presentedVideoDisplayRegion(at: $0) }
+    }
+
+    /// This view shows display 1 and the session does not have it yet.
+    private var waitsForVideoDisplay: Bool {
+        guard session.isHighPerformanceMode,
+              let index = videoDisplayIndex, index > 0 else { return false }
+        return shownVideoDisplayRegion == nil
+    }
+
     /// Lets the host trigger the file transfers panel and the curtain prompt from its own menu.
     public func desktopControls(_ controls: VNCDesktopControls?) -> Self {
         var copy = self
@@ -272,8 +301,13 @@ public struct RemoteDesktopView: View {
     public var body: some View {
         VStack(spacing: 0) {
             GeometryReader { geometry in
-                let framebufferSize = session.presentedFramebufferSize
-                let framebufferOrigin = session.presentedInputOrigin
+                let shownRegion = shownVideoDisplayRegion
+                let fullOrigin = session.presentedInputOrigin
+                let framebufferSize = waitsForVideoDisplay ? .zero
+                    : shownRegion?.size ?? session.presentedFramebufferSize
+                let framebufferOrigin = shownRegion.map {
+                    CGPoint(x: fullOrigin.x + $0.minX, y: fullOrigin.y + $0.minY)
+                } ?? fullOrigin
                 // The fitted screen stops above a docked HUD bar. Zoomed in, it
                 // still draws underneath: only the ZStack clips.
                 let contentSize = CGSize(
@@ -521,12 +555,20 @@ public struct RemoteDesktopView: View {
     private func desktopContent(in viewSize: CGSize) -> some View {
         if session.isHighPerformanceMode {
             #if canImport(UIKit)
-            AdaptiveDisplayView(
-                primaryRenderer: session.videoBandRenderer,
-                secondaryRenderer: session.secondaryVideoBandRenderer,
-                displayRegions: session.presentedVideoDisplayRegions,
-                brightnessGain: brightnessGain)
-                .frame(width: viewSize.width, height: viewSize.height)
+            if waitsForVideoDisplay {
+                Color.black
+                    .frame(width: viewSize.width, height: viewSize.height)
+            } else {
+                AdaptiveDisplayView(
+                    primaryRenderer: videoDisplayIndex == 1
+                        ? session.secondaryVideoBandRenderer : session.videoBandRenderer,
+                    secondaryRenderer: session.secondaryVideoBandRenderer,
+                    displayRegions: shownVideoDisplayRegion.map {
+                        [CGRect(origin: .zero, size: $0.size)]
+                    } ?? session.presentedVideoDisplayRegions,
+                    brightnessGain: brightnessGain)
+                    .frame(width: viewSize.width, height: viewSize.height)
+            }
             #else
             placeholderView
                 .frame(width: viewSize.width, height: viewSize.height)
@@ -1523,6 +1565,9 @@ private struct AdaptiveDisplayView: View {
         VideoBandView(
             renderer: renderer,
             brightnessGain: brightnessGain)
+            // A host view keeps the renderer it was made with, so a changed
+            // display needs a new one.
+            .id(ObjectIdentifier(renderer))
             .frame(
                 width: region.width * scale.width,
                 height: region.height * scale.height)
