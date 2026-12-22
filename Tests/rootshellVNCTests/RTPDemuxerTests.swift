@@ -86,6 +86,35 @@ final class RTPDemuxerTests: XCTestCase {
         XCTAssertEqual(result.first?.endOfAccessUnit, true)
     }
 
+    func testSingleNALUnitRequiresCompleteDONL() {
+        let demuxer = RTPDemuxer()
+        let payload = Data([0x02, 0x01, 0xD4, 0x14, 0xAA])
+        for length in 2...3 {
+            XCTAssertTrue(demuxer.feedPacket(packet(
+                sequence: UInt16(length), payload: payload.prefix(length))).isEmpty)
+        }
+        let result = demuxer.feedPacket(packet(sequence: 4, payload: payload))
+        XCTAssertEqual(result.map(\.nal), [Data([0x02, 0x01, 0xAA])])
+        XCTAssertEqual(result.first?.don, 0xD414)
+    }
+
+    func testSingleNALUnitStripsDONLFromEndOfSequence() {
+        let demuxer = RTPDemuxer()
+        let payload = Data([0x48, 0x01, 0xD4, 0x14])
+        let result = demuxer.feedPacket(packet(sequence: 5, payload: payload))
+        XCTAssertEqual(result.map(\.nal), [Data([0x48, 0x01])])
+        XCTAssertEqual(result.first?.don, 0xD414)
+    }
+
+    func testHeaderOnlyEndOfSequenceWithoutDONL() {
+        let demuxer = RTPDemuxer(usesDecodingOrderNumbers: false)
+        let header = Data([0x48, 0x01])
+        let result = demuxer.feedPacket(packet(sequence: 6, payload: header, marker: true))
+        XCTAssertEqual(result.map(\.nal), [header])
+        XCTAssertEqual(result.first?.don, 0)
+        XCTAssertEqual(result.first?.endOfAccessUnit, true)
+    }
+
     func testAggregationPacketWithoutDONL() throws {
         let demuxer = RTPDemuxer(usesDecodingOrderNumbers: false)
         let vps = Data([0x40, 0x01, 0xAA])

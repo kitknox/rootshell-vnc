@@ -297,6 +297,7 @@ public final class RTPDemuxer: @unchecked Sendable {
             // With DON enabled, Apple inserts a 2-byte DONL between the NAL
             // header and RBSP. The one-tile mode is ordinary HEVC RTP and its
             // RBSP starts immediately after the NAL header.
+            guard !usesDONL || packet.payload.count >= 2 + Self.donlLength else { return [] }
             let don = usesDONL ? Self.donl(in: packet.payload) : 0
             return [DemuxedNAL(
                 don: don,
@@ -319,7 +320,7 @@ public final class RTPDemuxer: @unchecked Sendable {
     /// Remove the DONL between the 2-byte NAL header and the NAL payload in a
     /// single-NAL-unit packet.
     private func stripSingleNALUnitDONL(_ payload: Data) -> Data {
-        guard payload.count > 2 + Self.donlLength else { return payload }
+        // End-of-sequence and end-of-bitstream NALs have an empty RBSP.
         let base = payload.startIndex
         var nal = Data(capacity: payload.count - Self.donlLength)
         nal.append(payload[base ..< base + 2])
