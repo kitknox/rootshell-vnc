@@ -7622,6 +7622,11 @@ public actor TransportSession {
         return estimate > 0 && estimate < profile.minimumBitrateBps
     }
 
+    static func appleMediaQualityWindowElapsed(startNanos: UInt64, nowNanos: UInt64) -> Bool {
+        // A queued packet can predate the clock sample used to record a gap.
+        nowNanos >= startNanos && nowNanos - startNanos >= 5_000_000_000
+    }
+
     /// Unrepaired-loss windows: two consecutive 5 s windows of at least 200
     /// packets with 20% or more lost mean High Performance is unusable.
     private func noteAppleMediaQualityWindow(
@@ -7635,7 +7640,8 @@ public actor TransportSession {
             appleMediaQualityWindowStartNanos = nowNanos
             return
         }
-        guard nowNanos &- appleMediaQualityWindowStartNanos >= 5_000_000_000 else {
+        guard Self.appleMediaQualityWindowElapsed(
+            startNanos: appleMediaQualityWindowStartNanos, nowNanos: nowNanos) else {
             return
         }
         let expected = appleMediaQualityWindowReceived + appleMediaQualityWindowLost
