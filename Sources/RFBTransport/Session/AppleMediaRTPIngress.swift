@@ -764,8 +764,14 @@ struct AppleMediaRTPReorderBuffer {
     /// fragments cannot complete after foregrounding, but retain the expected
     /// sequence so the first new packet yields a real measured gap.
     mutating func markMediaInterruption() {
+        compoundGapHeldPackets.removeAll(keepingCapacity: true)
         for ssrc in Array(streams.keys) {
             guard var state = streams[ssrc] else { continue }
+            guard state.started else {
+                // Start a fresh hold when this source sends its first packet after resume.
+                streams.removeValue(forKey: ssrc)
+                continue
+            }
             state.pending.removeAll(keepingCapacity: true)
             state.nearestFutureSequence = nil
             state.gapDeadlineNanos = nil

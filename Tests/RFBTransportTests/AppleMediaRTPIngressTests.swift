@@ -291,6 +291,35 @@ final class AppleMediaRTPIngressTests: XCTestCase {
         XCTAssertTrue(result.gaps.isEmpty)
     }
 
+    func testMediaInterruptionDiscardsHeldSiblingAndPreservesExpectedSequence() {
+        var reorder = makeReorderBuffer()
+        _ = reorder.insert(packet: packet(10), ssrc: 1, sequence: 10, nowNanos: 0)
+        _ = reorder.insert(packet: packet(20), ssrc: 2, sequence: 20, nowNanos: 1)
+        _ = reorder.flushExpired(nowNanos: 9)
+
+        _ = reorder.insert(packet: packet(12), ssrc: 1, sequence: 12, nowNanos: 10)
+        let held = reorder.insert(packet: packet(21), ssrc: 2, sequence: 21, nowNanos: 11)
+        XCTAssertTrue(held.packets.isEmpty)
+
+        reorder.markMediaInterruption()
+        XCTAssertNil(reorder.nextDeadlineNanos)
+        let resumed = reorder.insert(packet: packet(13), ssrc: 1, sequence: 13, nowNanos: 12)
+        XCTAssertEqual(resumed.packets, [packet(13)])
+        XCTAssertEqual(resumed.gaps, [.init(ssrc: 1, missingPacketCount: 2)])
+    }
+
+    func testMediaInterruptionRestartsStartupHoldOnNextPacket() {
+        var reorder = makeReorderBuffer()
+        _ = reorder.insert(packet: packet(10), ssrc: 1, sequence: 10, nowNanos: 0)
+        reorder.markMediaInterruption()
+        XCTAssertNil(reorder.nextDeadlineNanos)
+
+        _ = reorder.insert(packet: packet(40), ssrc: 1, sequence: 40, nowNanos: 100)
+        XCTAssertEqual(reorder.nextDeadlineNanos, 108)
+        XCTAssertTrue(reorder.flushExpired(nowNanos: 107).packets.isEmpty)
+        XCTAssertEqual(reorder.flushExpired(nowNanos: 108).packets, [packet(40)])
+    }
+
     func testKnownInterruptionAcceptsMoreThanHalfSequenceSpaceAsForwardGap() {
         var reorder = makeReorderBuffer()
         _ = reorder.insert(packet: packet(10), ssrc: 7, sequence: 10, nowNanos: 0)
