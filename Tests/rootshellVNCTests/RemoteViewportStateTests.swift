@@ -158,6 +158,27 @@ final class RemoteViewportStateTests: XCTestCase {
         XCTAssertEqual(after.y, before.y, accuracy: 0.001)
     }
 
+    func testRestoringPannedDisplayInSmallerWindowKeepsZoomAndAlignsInput() throws {
+        var viewport = RemoteViewportState()
+        viewport.zoom(by: 2, around: CGPoint(x: 500, y: 500),
+                      viewSize: viewSize, framebufferSize: framebufferSize)
+        viewport.pan(by: CGSize(width: 900, height: 500),
+                     viewSize: viewSize, framebufferSize: framebufferSize)
+
+        // The window shrank while the same video stream was unavailable.
+        let restoredSize = CGSize(width: 320, height: 640)
+        viewport.clampOffset(viewSize: restoredSize, framebufferSize: framebufferSize)
+
+        XCTAssertEqual(viewport.scale, 2)
+        XCTAssertEqual(viewport.offset.width, 320, accuracy: 0.001)
+        XCTAssertEqual(viewport.offset.height, 180, accuracy: 0.001)
+        let point = try XCTUnwrap(viewport.framebufferPoint(
+            for: CGPoint(x: 160, y: 320),
+            viewSize: restoredSize,
+            framebufferSize: framebufferSize))
+        XCTAssertEqual(point, .zero)
+    }
+
     func testPanAllowsDesktopEdgesToReachViewportCenter() throws {
         var viewport = RemoteViewportState()
         viewport.zoom(

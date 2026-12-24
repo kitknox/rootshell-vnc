@@ -63,19 +63,33 @@ public final class VNCFileTransferController {
     /// Names of the files the Mac says are being dragged on its screen.
     public private(set) var remoteDraggedNames: [String] = []
     @ObservationIgnored private(set) var remoteDraggedPaths: [String] = []
-    /// The remote pointer is over ``dragOutTarget`` during that drag.
-    public private(set) var remoteDragOverTarget = false
+    /// The remote pointer is over a download target during that drag.
+    public var remoteDragOverTarget: Bool { hoveredDragOutTarget != nil }
 
     /// The Mac is dragging files on its screen, so the host shows its target.
     public var showsDragOutTarget: Bool {
         canDownload && remoteDragInProgress && !remoteDraggedNames.isEmpty
     }
-    /// Framebuffer rectangle under the host's download target, or nil when
-    /// none is shown.
+    /// Framebuffer rectangle under the single desktop's download target.
     public var dragOutTarget: CGRect? {
-        didSet {
-            if dragOutTarget == nil { remoteDragOverTarget = false }
-        }
+        get { dragOutTargets[.desktop] }
+        set { setDragOutTarget(newValue, for: .desktop) }
+    }
+
+    // Each split window owns its rectangle, including during a display swap.
+    enum DragOutTargetID: Hashable {
+        case desktop
+        case window(UUID)
+    }
+
+    private var dragOutTargets: [DragOutTargetID: CGRect] = [:]
+    private(set) var hoveredDragOutTarget: DragOutTargetID?
+    @ObservationIgnored private var dragPoint: CGPoint?
+
+    func setDragOutTarget(_ rect: CGRect?, for id: DragOutTargetID) {
+        guard dragOutTargets[id] != rect else { return }
+        dragOutTargets[id] = rect
+        updateDragHover(at: dragPoint)
     }
 
     @ObservationIgnored weak var session: VNCSession?
@@ -220,7 +234,7 @@ public final class VNCFileTransferController {
         remoteDraggedPaths = []
         pressPoint = nil
         remoteDragInProgress = false
-        remoteDragOverTarget = false
+        updateDragHover(at: nil)
         let message = String(localized: "The connection closed.", bundle: .module)
         for transfer in transfers where transfer.isActive {
             // A local move needs no connection; it finishes on its own.
@@ -244,13 +258,14 @@ public final class VNCFileTransferController {
     /// precedes the release that drops onto the Mac's helper.
     func observePointer(buttonMask: UInt8, x: UInt16, y: UInt16) {
         guard activeUploadDrag == nil else { return }
+        let point = CGPoint(x: CGFloat(x), y: CGFloat(y))
         guard buttonMask & TouchInputHandler.leftButton != 0 else {
-            if pressPoint != nil, showsDragOutTarget, targetContains(x, y) {
+            if pressPoint != nil, showsDragOutTarget, target(at: point) != nil {
                 requestDragOut()
             }
             pressPoint = nil
             remoteDragInProgress = false
-            remoteDragOverTarget = false
+            updateDragHover(at: nil)
             if !remoteDraggedNames.isEmpty { remoteDraggedNames = [] }
             remoteDraggedPaths = []
             return
@@ -263,8 +278,7 @@ public final class VNCFileTransferController {
            abs(Int(x) - Int(press.x)) + abs(Int(y) - Int(press.y)) >= Self.dragThreshold {
             remoteDragInProgress = true
         }
-        let over = showsDragOutTarget && targetContains(x, y)
-        if over != remoteDragOverTarget { remoteDragOverTarget = over }
+        updateDragHover(at: point)
     }
 
     func handle(_ request: AppleFileTransferProtocol.UploadRequest) {
@@ -289,6 +303,7 @@ public final class VNCFileTransferController {
             // Unasked, it announces a file drag that started on its screen.
             remoteDraggedNames = reply.paths.map { ($0 as NSString).lastPathComponent }
             remoteDraggedPaths = reply.paths
+            updateDragHover(at: dragPoint)
         }
     }
 
@@ -551,7 +566,7 @@ public final class VNCFileTransferController {
     func handOffRemoteDrag() {
         pressPoint = nil
         remoteDragInProgress = false
-        remoteDragOverTarget = false
+        updateDragHover(at: nil)
         remoteDraggedNames = []
         remoteDraggedPaths = []
         session?.sendKeyEvent(downFlag: true, key: Self.escapeKeysym)
@@ -683,8 +698,14 @@ public final class VNCFileTransferController {
         session?.enqueueFileTransferControl(message)
     }
 
-    private func targetContains(_ x: UInt16, _ y: UInt16) -> Bool {
-        dragOutTarget?.contains(CGPoint(x: CGFloat(x), y: CGFloat(y))) == true
+    private func target(at point: CGPoint) -> DragOutTargetID? {
+        dragOutTargets.first { $0.value.contains(point) }?.key
+    }
+
+    private func updateDragHover(at point: CGPoint?) {
+        dragPoint = point
+        let hovered = showsDragOutTarget ? point.flatMap { target(at: $0) } : nil
+        if hoveredDragOutTarget != hovered { hoveredDragOutTarget = hovered }
     }
 
     private func makeHandle() -> UInt32 {

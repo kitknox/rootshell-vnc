@@ -80,6 +80,7 @@ public struct RemoteDesktopView: View {
     @State private var keyboardViewportMetrics = DockedKeyboardViewportMetrics()
     @State private var hardwareKeyboardAttached = false
     @State private var showsFileTransfers = false
+    @State private var dragOutWindowID = UUID()
     @State private var hudFrame = HUDFrameModel()
     @State private var trackpadDragLock = TrackpadDragLock()
     #endif
@@ -102,6 +103,8 @@ public struct RemoteDesktopView: View {
     private var screenPlaceholder: AnyView?
     /// The host shows the HUD's items in its own menu (the Mac menu bar). Off by default.
     private var hidesHUD = false
+    /// With two video displays, show only this one (0 or 1). Nil shows all.
+    private var videoDisplayIndex: Int?
     private var desktopControls: VNCDesktopControls?
     #if canImport(UIKit)
     private var hudAccessory: HUDAccessory?
@@ -210,6 +213,33 @@ public struct RemoteDesktopView: View {
         return copy
     }
 
+    /// Shows one of the two video displays of a High Performance session (0 or
+    /// 1), so each display can have its own view. Pointer positions are
+    /// relative to that display. Nil, the default, shows all displays in one
+    /// view.
+    ///
+    /// The video layer of a display can be in one view only, so two views of
+    /// one session must show different displays. Until the session has two
+    /// video displays, display 0 shows the whole desktop and display 1 is black.
+    public func showsVideoDisplay(_ index: Int?) -> Self {
+        var copy = self
+        copy.videoDisplayIndex = index
+        return copy
+    }
+
+    /// The rectangle of the shown display in framebuffer pixels. Nil when this
+    /// view shows all displays, or the session does not have two yet.
+    private var shownVideoDisplayRegion: CGRect? {
+        videoDisplayIndex.flatMap { session.presentedVideoDisplayRegion(at: $0) }
+    }
+
+    /// ServerInit can connect before the video offer, and Standard fallback
+    /// can leave us connected without a second stream indefinitely.
+    var waitsForVideoDisplay: Bool {
+        guard let index = videoDisplayIndex, index > 0 else { return false }
+        return shownVideoDisplayRegion == nil
+    }
+
     /// Lets the host trigger the file transfers panel and the curtain prompt from its own menu.
     public func desktopControls(_ controls: VNCDesktopControls?) -> Self {
         var copy = self
@@ -265,15 +295,37 @@ public struct RemoteDesktopView: View {
 
     #if canImport(UIKit)
     private var showsHUD: Bool { !hidesHUD && !hudPlacement.isHidden }
+
+    // The overlay reports no final measurements when it is dismantled.
+    private func clearHUDMeasurements() {
+        hudReserve = 0
+        hudFrame.frame = .zero
+    }
     #else
     private var showsHUD: Bool { !hidesHUD }
     #endif
 
     public var body: some View {
+        if waitsForVideoDisplay {
+            Color.black.ignoresSafeArea()
+                #if canImport(UIKit)
+                // The host can hide or undock the HUD before the display returns.
+                .onAppear { clearHUDMeasurements() }
+                #endif
+        } else {
+            desktop
+        }
+    }
+
+    private var desktop: some View {
         VStack(spacing: 0) {
             GeometryReader { geometry in
-                let framebufferSize = session.presentedFramebufferSize
-                let framebufferOrigin = session.presentedInputOrigin
+                let shownRegion = shownVideoDisplayRegion
+                let fullOrigin = session.presentedInputOrigin
+                let framebufferSize = shownRegion?.size ?? session.presentedFramebufferSize
+                let framebufferOrigin = shownRegion.map {
+                    CGPoint(x: fullOrigin.x + $0.minX, y: fullOrigin.y + $0.minY)
+                } ?? fullOrigin
                 // The fitted screen stops above a docked HUD bar. Zoomed in, it
                 // still draws underneath: only the ZStack clips.
                 let contentSize = CGSize(
@@ -355,7 +407,9 @@ public struct RemoteDesktopView: View {
                     updateRemoteDisplaySizeFromMeasuredContainer()
                     #endif
                 }
-                .onChange(of: framebufferSize) { _, newSize in
+                // The viewport survives a missing display. The window may
+                // have resized while this GeometryReader was absent.
+                .onChange(of: framebufferSize, initial: true) { _, newSize in
                     viewport.clampOffset(
                         viewSize: contentSize,
                         framebufferSize: newSize)
@@ -443,7 +497,8 @@ public struct RemoteDesktopView: View {
             updateRemoteDisplaySizeFromMeasuredContainer()
             #endif
         }
-        .onChange(of: keyboardCapture.softwareKeyboardRequested) { _, requested in
+        // Pick up host requests made while the second display was waiting.
+        .onChange(of: keyboardCapture.softwareKeyboardRequested, initial: true) { _, requested in
             if keyboardActive != requested {
                 keyboardActive = requested
             }
@@ -488,12 +543,9 @@ public struct RemoteDesktopView: View {
             desktopControls?.follow(keyboardHandler)
         }
         #if canImport(UIKit)
-        // The overlay's teardown never reports, so its last measurements would
-        // keep shortening the screen and steering the composition preview.
         .onChange(of: showsHUD) { _, shows in
             guard !shows else { return }
-            hudReserve = 0
-            hudFrame.frame = .zero
+            clearHUDMeasurements()
             // The HUD holds the only control that releases the drag lock.
             trackpadDragLock.inputView?.releaseTrackpadDragLock()
         }
@@ -522,9 +574,12 @@ public struct RemoteDesktopView: View {
         if session.isHighPerformanceMode {
             #if canImport(UIKit)
             AdaptiveDisplayView(
-                primaryRenderer: session.videoBandRenderer,
+                primaryRenderer: videoDisplayIndex == 1
+                    ? session.secondaryVideoBandRenderer : session.videoBandRenderer,
                 secondaryRenderer: session.secondaryVideoBandRenderer,
-                displayRegions: session.presentedVideoDisplayRegions,
+                displayRegions: shownVideoDisplayRegion.map {
+                    [CGRect(origin: .zero, size: $0.size)]
+                } ?? session.presentedVideoDisplayRegions,
                 brightnessGain: brightnessGain)
                 .frame(width: viewSize.width, height: viewSize.height)
             #else
@@ -659,6 +714,8 @@ public struct RemoteDesktopView: View {
         framebufferOrigin: CGPoint
     ) -> some View {
         let transfers = session.fileTransfers
+        let targetID: VNCFileTransferController.DragOutTargetID =
+            videoDisplayIndex == nil ? .desktop : .window(dragOutWindowID)
         let geometry = DragOutTargetGeometry(
             viewSize: viewSize,
             framebufferSize: framebufferSize,
@@ -668,7 +725,7 @@ public struct RemoteDesktopView: View {
             if transfers.showsDragOutTarget, let target = dragOutTargetFrame(geometry) {
                 VNCDragOutTargetView(
                     names: transfers.remoteDraggedNames,
-                    isTargeted: transfers.remoteDragOverTarget)
+                    isTargeted: transfers.hoveredDragOutTarget == targetID)
                     .position(x: target.midX, y: target.midY)
                     .allowsHitTesting(false)
                     .transition(.opacity)
@@ -684,10 +741,12 @@ public struct RemoteDesktopView: View {
         }
         .animation(.easeOut(duration: 0.15), value: transfers.showsDragOutTarget)
         .animation(.easeOut(duration: 0.2), value: showsFileTransfers)
-        .onAppear { updateDragOutTarget(geometry) }
-        .onChange(of: geometry) { _, newGeometry in
-            updateDragOutTarget(newGeometry)
+        .onChange(of: geometry, initial: true) { _, newGeometry in
+            transfers.setDragOutTarget(remoteDragOutTarget(newGeometry), for: targetID)
         }
+        .onDisappear { transfers.setDragOutTarget(nil, for: targetID) }
+        .id(targetID)
+        .id(ObjectIdentifier(transfers))
         .onChange(of: transfers.transfers.count) { oldCount, newCount in
             if newCount > oldCount { showsFileTransfers = true }
         }
@@ -709,8 +768,7 @@ public struct RemoteDesktopView: View {
             height: size.height)
     }
 
-    private func updateDragOutTarget(_ geometry: DragOutTargetGeometry) {
-        let transfers = session.fileTransfers
+    private func remoteDragOutTarget(_ geometry: DragOutTargetGeometry) -> CGRect? {
         func remotePoint(_ point: CGPoint) -> CGPoint? {
             geometry.viewport.framebufferPoint(
                 for: point,
@@ -719,16 +777,12 @@ public struct RemoteDesktopView: View {
         }
         guard let frame = dragOutTargetFrame(geometry),
               let topLeft = remotePoint(CGPoint(x: frame.minX, y: frame.minY)),
-              let bottomRight = remotePoint(CGPoint(x: frame.maxX - 0.5, y: frame.maxY - 0.5)) else {
-            if transfers.dragOutTarget != nil { transfers.dragOutTarget = nil }
-            return
-        }
-        let rect = CGRect(
+              let bottomRight = remotePoint(CGPoint(x: frame.maxX - 0.5, y: frame.maxY - 0.5)) else { return nil }
+        return CGRect(
             x: topLeft.x + geometry.framebufferOrigin.x,
             y: topLeft.y + geometry.framebufferOrigin.y,
             width: bottomRight.x - topLeft.x,
             height: bottomRight.y - topLeft.y)
-        if transfers.dragOutTarget != rect { transfers.dragOutTarget = rect }
     }
     #endif
 
@@ -1523,6 +1577,9 @@ private struct AdaptiveDisplayView: View {
         VideoBandView(
             renderer: renderer,
             brightnessGain: brightnessGain)
+            // A host view keeps the renderer it was made with, so a changed
+            // display needs a new one.
+            .id(ObjectIdentifier(renderer))
             .frame(
                 width: region.width * scale.width,
                 height: region.height * scale.height)

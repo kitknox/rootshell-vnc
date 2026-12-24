@@ -50,6 +50,57 @@ final class VNCFileTransferControllerTests: XCTestCase {
         controller.remove(controller.transfers[0].id)
     }
 
+    func testEitherWindowCanReceiveADropAndOnlyItHighlights() {
+        for x: UInt16 in [100, 2980] {
+            let controller = VNCFileTransferController()
+            controller.updateSupport(upload: true, download: true)
+            let first = VNCFileTransferController.DragOutTargetID.window(UUID())
+            let second = VNCFileTransferController.DragOutTargetID.window(UUID())
+            let rect = CGRect(x: 0, y: 0, width: 200, height: 50)
+            controller.setDragOutTarget(rect, for: first)
+            controller.setDragOutTarget(rect.offsetBy(dx: 2880, dy: 0), for: second)
+
+            controller.observePointer(buttonMask: 1, x: 300, y: 300)
+            controller.observePointer(buttonMask: 1, x: 100, y: 20)
+            controller.handle(reply(paths: ["/Users/x/a.txt"]))
+            XCTAssertEqual(controller.hoveredDragOutTarget, first)
+            controller.observePointer(buttonMask: 1, x: 2980, y: 20)
+            XCTAssertEqual(controller.hoveredDragOutTarget, second)
+
+            // Use the release location even if the last move was in another window.
+            controller.observePointer(buttonMask: 0, x: x, y: 20)
+            XCTAssertFalse(controller.remoteDragOverTarget)
+            controller.handle(reply(paths: ["/Users/x/a.txt"]))
+            XCTAssertEqual(controller.transfers.map(\.direction), [.download])
+            if let transfer = controller.transfers.first { controller.remove(transfer.id) }
+        }
+    }
+
+    func testMovingAndRemovingATargetLeavesTheOtherWindowIntact() {
+        let controller = VNCFileTransferController()
+        controller.updateSupport(upload: true, download: true)
+        let first = VNCFileTransferController.DragOutTargetID.window(UUID())
+        let second = VNCFileTransferController.DragOutTargetID.window(UUID())
+        let rect = CGRect(x: 0, y: 0, width: 200, height: 50)
+        controller.setDragOutTarget(rect, for: first)
+        controller.setDragOutTarget(rect.offsetBy(dx: 2880, dy: 0), for: second)
+        controller.observePointer(buttonMask: 1, x: 300, y: 300)
+        controller.observePointer(buttonMask: 1, x: 100, y: 20)
+        controller.handle(reply(paths: ["/Users/x/a.txt"]))
+
+        controller.setDragOutTarget(rect.offsetBy(dx: 300, dy: 0), for: first)
+        XCTAssertFalse(controller.remoteDragOverTarget)
+        controller.observePointer(buttonMask: 1, x: 400, y: 20)
+        XCTAssertEqual(controller.hoveredDragOutTarget, first)
+        controller.setDragOutTarget(nil, for: first)
+        XCTAssertFalse(controller.remoteDragOverTarget)
+        controller.observePointer(buttonMask: 1, x: 2980, y: 20)
+        XCTAssertEqual(controller.hoveredDragOutTarget, second)
+        controller.observePointer(buttonMask: 0, x: 400, y: 20)
+        controller.handle(reply(paths: ["/Users/x/a.txt"]))
+        XCTAssertTrue(controller.transfers.isEmpty)
+    }
+
     // MARK: - Upload drag
 
     func testCancelledUploadDragLeavesNothingBehind() {
