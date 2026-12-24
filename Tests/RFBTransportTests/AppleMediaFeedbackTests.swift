@@ -3,6 +3,16 @@ import XCTest
 @testable import RFBTransport
 
 final class AppleMediaFeedbackTests: XCTestCase {
+    func testQueuedArrivalBeforeLossFlushDoesNotCloseQualityWindow() {
+        let flush: UInt64 = 10_000_000_000
+        XCTAssertFalse(TransportSession.appleMediaQualityWindowElapsed(
+            startNanos: flush, nowNanos: flush - 1))
+        XCTAssertFalse(TransportSession.appleMediaQualityWindowElapsed(
+            startNanos: flush, nowNanos: flush + 4_999_999_999))
+        XCTAssertTrue(TransportSession.appleMediaQualityWindowElapsed(
+            startNanos: flush, nowNanos: flush + 5_000_000_000))
+    }
+
     func testCompoundRecoverySelectsLowestBaseSSRC() {
         XCTAssertEqual(
             appleMediaCompoundBaseSSRC([
