@@ -183,6 +183,33 @@ final class PointerOriginTests: XCTestCase {
         XCTAssertNil(session.presentedVideoDisplayRegion(at: 1))
     }
 
+    func testSecondWindowWaitsThroughNegotiationAndStandardFallback() async {
+        let session = VNCSession(configuration: VNCConfiguration(
+            videoQualityMode: .adaptive, displayMode: .twoVirtualDisplays))
+        let desktop = RemoteDesktopView(session: session)
+        let first = desktop.showsVideoDisplay(0)
+        let second = desktop.showsVideoDisplay(1)
+        await session.handleServerInit(ServerInit(
+            framebufferWidth: 5760, framebufferHeight: 1800,
+            pixelFormat: .bgra8888, name: "Mac"))
+
+        XCTAssertTrue(session.connectionState.isConnected)
+        XCTAssertTrue(second.waitsForVideoDisplay)
+        XCTAssertFalse(first.waitsForVideoDisplay)
+        XCTAssertFalse(desktop.waitsForVideoDisplay)
+
+        session.isHighPerformanceMode = true
+        XCTAssertTrue(second.waitsForVideoDisplay)
+        session.activeVideoDisplayCount = 2
+        XCTAssertFalse(second.waitsForVideoDisplay)
+        session.activeVideoDisplayCount = 1
+        XCTAssertTrue(second.waitsForVideoDisplay)
+        session.isHighPerformanceMode = false
+        XCTAssertTrue(second.waitsForVideoDisplay)
+        XCTAssertFalse(first.waitsForVideoDisplay)
+        XCTAssertFalse(second.showsVideoDisplay(nil).waitsForVideoDisplay)
+    }
+
     func testAPointInTheViewOfTheSecondDisplayAddsItsOffset() async throws {
         let session = await twoVirtualDisplaySession()
         let region = try XCTUnwrap(session.presentedVideoDisplayRegion(at: 1))

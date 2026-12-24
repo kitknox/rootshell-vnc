@@ -80,6 +80,7 @@ public struct RemoteDesktopView: View {
     @State private var keyboardViewportMetrics = DockedKeyboardViewportMetrics()
     @State private var hardwareKeyboardAttached = false
     @State private var showsFileTransfers = false
+    @State private var dragOutWindowID = UUID()
     @State private var hudFrame = HUDFrameModel()
     @State private var trackpadDragLock = TrackpadDragLock()
     #endif
@@ -232,10 +233,10 @@ public struct RemoteDesktopView: View {
         videoDisplayIndex.flatMap { session.presentedVideoDisplayRegion(at: $0) }
     }
 
-    /// This view shows display 1 and the session does not have it yet.
-    private var waitsForVideoDisplay: Bool {
-        guard session.isHighPerformanceMode,
-              let index = videoDisplayIndex, index > 0 else { return false }
+    /// ServerInit can connect before the video offer, and Standard fallback
+    /// can leave us connected without a second stream indefinitely.
+    var waitsForVideoDisplay: Bool {
+        guard let index = videoDisplayIndex, index > 0 else { return false }
         return shownVideoDisplayRegion == nil
     }
 
@@ -294,17 +295,34 @@ public struct RemoteDesktopView: View {
 
     #if canImport(UIKit)
     private var showsHUD: Bool { !hidesHUD && !hudPlacement.isHidden }
+
+    // The overlay reports no final measurements when it is dismantled.
+    private func clearHUDMeasurements() {
+        hudReserve = 0
+        hudFrame.frame = .zero
+    }
     #else
     private var showsHUD: Bool { !hidesHUD }
     #endif
 
     public var body: some View {
+        if waitsForVideoDisplay {
+            Color.black.ignoresSafeArea()
+                #if canImport(UIKit)
+                // The host can hide or undock the HUD before the display returns.
+                .onAppear { clearHUDMeasurements() }
+                #endif
+        } else {
+            desktop
+        }
+    }
+
+    private var desktop: some View {
         VStack(spacing: 0) {
             GeometryReader { geometry in
                 let shownRegion = shownVideoDisplayRegion
                 let fullOrigin = session.presentedInputOrigin
-                let framebufferSize = waitsForVideoDisplay ? .zero
-                    : shownRegion?.size ?? session.presentedFramebufferSize
+                let framebufferSize = shownRegion?.size ?? session.presentedFramebufferSize
                 let framebufferOrigin = shownRegion.map {
                     CGPoint(x: fullOrigin.x + $0.minX, y: fullOrigin.y + $0.minY)
                 } ?? fullOrigin
@@ -389,7 +407,9 @@ public struct RemoteDesktopView: View {
                     updateRemoteDisplaySizeFromMeasuredContainer()
                     #endif
                 }
-                .onChange(of: framebufferSize) { _, newSize in
+                // The viewport survives a missing display. The window may
+                // have resized while this GeometryReader was absent.
+                .onChange(of: framebufferSize, initial: true) { _, newSize in
                     viewport.clampOffset(
                         viewSize: contentSize,
                         framebufferSize: newSize)
@@ -477,7 +497,8 @@ public struct RemoteDesktopView: View {
             updateRemoteDisplaySizeFromMeasuredContainer()
             #endif
         }
-        .onChange(of: keyboardCapture.softwareKeyboardRequested) { _, requested in
+        // Pick up host requests made while the second display was waiting.
+        .onChange(of: keyboardCapture.softwareKeyboardRequested, initial: true) { _, requested in
             if keyboardActive != requested {
                 keyboardActive = requested
             }
@@ -522,12 +543,9 @@ public struct RemoteDesktopView: View {
             desktopControls?.follow(keyboardHandler)
         }
         #if canImport(UIKit)
-        // The overlay's teardown never reports, so its last measurements would
-        // keep shortening the screen and steering the composition preview.
         .onChange(of: showsHUD) { _, shows in
             guard !shows else { return }
-            hudReserve = 0
-            hudFrame.frame = .zero
+            clearHUDMeasurements()
             // The HUD holds the only control that releases the drag lock.
             trackpadDragLock.inputView?.releaseTrackpadDragLock()
         }
@@ -555,20 +573,15 @@ public struct RemoteDesktopView: View {
     private func desktopContent(in viewSize: CGSize) -> some View {
         if session.isHighPerformanceMode {
             #if canImport(UIKit)
-            if waitsForVideoDisplay {
-                Color.black
-                    .frame(width: viewSize.width, height: viewSize.height)
-            } else {
-                AdaptiveDisplayView(
-                    primaryRenderer: videoDisplayIndex == 1
-                        ? session.secondaryVideoBandRenderer : session.videoBandRenderer,
-                    secondaryRenderer: session.secondaryVideoBandRenderer,
-                    displayRegions: shownVideoDisplayRegion.map {
-                        [CGRect(origin: .zero, size: $0.size)]
-                    } ?? session.presentedVideoDisplayRegions,
-                    brightnessGain: brightnessGain)
-                    .frame(width: viewSize.width, height: viewSize.height)
-            }
+            AdaptiveDisplayView(
+                primaryRenderer: videoDisplayIndex == 1
+                    ? session.secondaryVideoBandRenderer : session.videoBandRenderer,
+                secondaryRenderer: session.secondaryVideoBandRenderer,
+                displayRegions: shownVideoDisplayRegion.map {
+                    [CGRect(origin: .zero, size: $0.size)]
+                } ?? session.presentedVideoDisplayRegions,
+                brightnessGain: brightnessGain)
+                .frame(width: viewSize.width, height: viewSize.height)
             #else
             placeholderView
                 .frame(width: viewSize.width, height: viewSize.height)
@@ -701,6 +714,8 @@ public struct RemoteDesktopView: View {
         framebufferOrigin: CGPoint
     ) -> some View {
         let transfers = session.fileTransfers
+        let targetID: VNCFileTransferController.DragOutTargetID =
+            videoDisplayIndex == nil ? .desktop : .window(dragOutWindowID)
         let geometry = DragOutTargetGeometry(
             viewSize: viewSize,
             framebufferSize: framebufferSize,
@@ -710,7 +725,7 @@ public struct RemoteDesktopView: View {
             if transfers.showsDragOutTarget, let target = dragOutTargetFrame(geometry) {
                 VNCDragOutTargetView(
                     names: transfers.remoteDraggedNames,
-                    isTargeted: transfers.remoteDragOverTarget)
+                    isTargeted: transfers.hoveredDragOutTarget == targetID)
                     .position(x: target.midX, y: target.midY)
                     .allowsHitTesting(false)
                     .transition(.opacity)
@@ -726,10 +741,12 @@ public struct RemoteDesktopView: View {
         }
         .animation(.easeOut(duration: 0.15), value: transfers.showsDragOutTarget)
         .animation(.easeOut(duration: 0.2), value: showsFileTransfers)
-        .onAppear { updateDragOutTarget(geometry) }
-        .onChange(of: geometry) { _, newGeometry in
-            updateDragOutTarget(newGeometry)
+        .onChange(of: geometry, initial: true) { _, newGeometry in
+            transfers.setDragOutTarget(remoteDragOutTarget(newGeometry), for: targetID)
         }
+        .onDisappear { transfers.setDragOutTarget(nil, for: targetID) }
+        .id(targetID)
+        .id(ObjectIdentifier(transfers))
         .onChange(of: transfers.transfers.count) { oldCount, newCount in
             if newCount > oldCount { showsFileTransfers = true }
         }
@@ -751,8 +768,7 @@ public struct RemoteDesktopView: View {
             height: size.height)
     }
 
-    private func updateDragOutTarget(_ geometry: DragOutTargetGeometry) {
-        let transfers = session.fileTransfers
+    private func remoteDragOutTarget(_ geometry: DragOutTargetGeometry) -> CGRect? {
         func remotePoint(_ point: CGPoint) -> CGPoint? {
             geometry.viewport.framebufferPoint(
                 for: point,
@@ -761,16 +777,12 @@ public struct RemoteDesktopView: View {
         }
         guard let frame = dragOutTargetFrame(geometry),
               let topLeft = remotePoint(CGPoint(x: frame.minX, y: frame.minY)),
-              let bottomRight = remotePoint(CGPoint(x: frame.maxX - 0.5, y: frame.maxY - 0.5)) else {
-            if transfers.dragOutTarget != nil { transfers.dragOutTarget = nil }
-            return
-        }
-        let rect = CGRect(
+              let bottomRight = remotePoint(CGPoint(x: frame.maxX - 0.5, y: frame.maxY - 0.5)) else { return nil }
+        return CGRect(
             x: topLeft.x + geometry.framebufferOrigin.x,
             y: topLeft.y + geometry.framebufferOrigin.y,
             width: bottomRight.x - topLeft.x,
             height: bottomRight.y - topLeft.y)
-        if transfers.dragOutTarget != rect { transfers.dragOutTarget = rect }
     }
     #endif
 
