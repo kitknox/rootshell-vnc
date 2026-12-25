@@ -442,7 +442,7 @@ final class TightEncodingRenderer {
         switch filter {
         case 0:
             pixels = compact
-                ? expandCompactRGB(filtered, pixelCount: width * height)
+                ? TightPixels.expandRGB(filtered, pixelCount: width * height)
                 : filtered
         case 1:
             pixels = try expandPalette(
@@ -453,7 +453,7 @@ final class TightEncodingRenderer {
                 throw RenderingError.invalidTileData(
                     "Tight gradient requires 24-bit true color")
             }
-            pixels = decodeGradient(filtered, width: width, height: height)
+            pixels = TightPixels.decodeGradient(filtered, width: width, height: height)
         default:
             throw RenderingError.invalidTileData(
                 "Unsupported Tight filter \(filter)")
@@ -513,75 +513,14 @@ final class TightEncodingRenderer {
         guard !palette.isEmpty else {
             throw RenderingError.invalidTileData("Empty Tight palette")
         }
-        var output = Data(capacity: width * height * bytesPerPixel)
-        if palette.count == 2 {
-            let rowBytes = (width + 7) / 8
-            guard indices.count >= rowBytes * height else {
-                throw RenderingError.insufficientData(
-                    expected: rowBytes * height, got: indices.count)
-            }
-            for row in 0..<height {
-                for column in 0..<width {
-                    let byte = indices[row * rowBytes + column / 8]
-                    let index = Int((byte >> (7 - column % 8)) & 1)
-                    output.append(palette[index])
-                }
-            }
-        } else {
-            guard indices.count >= width * height else {
-                throw RenderingError.insufficientData(
-                    expected: width * height, got: indices.count)
-            }
-            for index in indices.prefix(width * height) {
-                let paletteIndex = min(Int(index), palette.count - 1)
-                output.append(palette[paletteIndex])
-            }
+        let needed = palette.count == 2 ? (width + 7) / 8 * height : width * height
+        guard indices.count >= needed else {
+            throw RenderingError.insufficientData(
+                expected: needed, got: indices.count)
         }
-        return output
-    }
-
-    private func decodeGradient(
-        _ residuals: Data,
-        width: Int,
-        height: Int
-    ) -> Data {
-        var previous = [UInt8](repeating: 0, count: width * 3)
-        var current = [UInt8](repeating: 0, count: width * 3)
-        var output = Data(capacity: width * height * 4)
-        var source = residuals.startIndex
-        for _ in 0..<height {
-            for x in 0..<width {
-                for component in 0..<3 {
-                    let position = x * 3 + component
-                    let left = x == 0 ? 0 : Int(current[position - 3])
-                    let up = Int(previous[position])
-                    let upLeft = x == 0 ? 0 : Int(previous[position - 3])
-                    let estimate = min(max(left + up - upLeft, min(left, up)), max(left, up))
-                    current[position] = UInt8(truncatingIfNeeded:
-                        estimate + Int(residuals[source]))
-                    source += 1
-                }
-                output.append(current[x * 3 + 2]) // B
-                output.append(current[x * 3 + 1]) // G
-                output.append(current[x * 3])     // R
-                output.append(0xFF)
-            }
-            swap(&previous, &current)
-        }
-        return output
-    }
-
-    private func expandCompactRGB(_ data: Data, pixelCount: Int) -> Data {
-        var output = Data(capacity: pixelCount * 4)
-        var offset = data.startIndex
-        for _ in 0..<pixelCount {
-            output.append(data[offset + 2])
-            output.append(data[offset + 1])
-            output.append(data[offset])
-            output.append(0xFF)
-            offset += 3
-        }
-        return output
+        return TightPixels.expandPalette(
+            indices, palette: palette, width: width, height: height,
+            bytesPerPixel: bytesPerPixel)
     }
 
     private func readPixel(
