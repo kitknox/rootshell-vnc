@@ -48,6 +48,21 @@ final class AppleVirtualDisplayHDRTests: XCTestCase {
         return mac
     }
 
+    /// The session can ask for the size before it sets its sink. Lost, the
+    /// picture kept the shape of the whole desktop until the next resize.
+    func testARequestedSizeReachesASinkThatComesLater() async throws {
+        let mac = try await connectedMac()
+        let sizes = AsyncStream<String>.makeStream()
+        await mac.session.setAppleRemoteDisplaySizeSink { sizes.continuation.yield("first \($0)x\($1)") }
+        // Reported once: a replaced sink gets nothing more.
+        await mac.session.setAppleRemoteDisplaySizeSink { sizes.continuation.yield("second \($0)x\($1)") }
+        sizes.continuation.finish()
+        var reported: [String] = []
+        for await size in sizes.stream { reported.append(size) }
+        XCTAssertEqual(reported, ["first 3632x2272"])
+        await mac.session.disconnect()
+    }
+
     func testTurningHDROnAndOffSendsTheDisplayAgainWithOnlyTheFlagChanged() async throws {
         let mac = try await connectedMac()
 
