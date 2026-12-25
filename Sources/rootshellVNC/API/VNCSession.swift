@@ -1214,7 +1214,7 @@ public final class VNCSession {
     private var framebuffer: Framebuffer?
     private var renderer: FramebufferRenderer?
     var standardFramebufferSize: CGSize? { framebuffer?.size }
-    private var videoStreamManager: VideoStreamManager?
+    var videoStreamManager: VideoStreamManager?
     private var secondaryVideoStreamManager: VideoStreamManager?
     @ObservationIgnored
     private var primaryBandCoalescer: BandFrameCoalescer?
@@ -3234,10 +3234,7 @@ public final class VNCSession {
         }
         if let width = outcome.resizedWidth,
            let height = outcome.resizedHeight {
-            await applyDesktopResizeMetadata(
-                width: width,
-                height: height,
-                resizeExistingRenderer: false)
+            await applyServerDesktopSize(width: width, height: height)
         }
         // Delivery-time recheck: drain through the exact same coalescing
         // handoff slot as direct deliveries so path switches always present
@@ -3286,6 +3283,20 @@ public final class VNCSession {
                 "Deferred \(deferredFramebufferRects.count) framebuffer rectangles "
                     + "until positive geometry arrives")
         }
+    }
+
+    /// A size the server sent with its framebuffer updates. When the app is busy
+    /// while connecting, the size of the Mac's own desktop can be handled after
+    /// the virtual display took over. The picture then sat tiny in a canvas of
+    /// the old desktop. With one virtual display the video stream has the size.
+    func applyServerDesktopSize(width: UInt16, height: UInt16) async {
+        await applyDesktopResizeMetadata(
+            width: width, height: height, resizeExistingRenderer: false)
+        guard isHighPerformanceMode, activeVideoDisplayCount == 1,
+              configuration.displaySizingMode == .matchClient,
+              let manager = videoStreamManager else { return }
+        // After the `updateFrameGeometry` that the call above put in this queue.
+        mediaQueue.async { manager.reportCodedGeometryIfDifferent() }
     }
 
     /// Apply one live geometry transition to every consumer of framebuffer
@@ -4718,10 +4729,7 @@ public final class VNCSession {
         }
         if let width = effects.resizedWidth,
            let height = effects.resizedHeight {
-            await applyDesktopResizeMetadata(
-                width: width,
-                height: height,
-                resizeExistingRenderer: false)
+            await applyServerDesktopSize(width: width, height: height)
         }
         applyCursorUpdate(effects.cursorUpdate)
     }

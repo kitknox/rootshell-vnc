@@ -437,6 +437,9 @@ public actor TransportSession {
     private var appleMediaSenderClockSink:
         (@Sendable (AppleMediaSenderClockMapping) -> Void)?
     private var appleRemoteDisplaySizeSink: (@Sendable (UInt16, UInt16) -> Void)?
+    /// A requested size that no sink has seen yet. The request can go out while
+    /// the session still prepares the video stream, before it sets the sink.
+    private var unreportedAppleRemoteDisplaySize: (width: UInt16, height: UInt16)?
     private var appleRemoteDisplayResizeSettledSink:
         (@Sendable (Bool) -> Void)?
     private var activeAppleMediaTilesPerFrame = Int(
@@ -1780,6 +1783,10 @@ public actor TransportSession {
         _ sink: (@Sendable (UInt16, UInt16) -> Void)?
     ) {
         appleRemoteDisplaySizeSink = sink
+        if let sink, let size = unreportedAppleRemoteDisplaySize {
+            unreportedAppleRemoteDisplaySize = nil
+            sink(size.width, size.height)
+        }
     }
 
     /// Reports whether every staged Apple virtual-display request has reached
@@ -2089,6 +2096,7 @@ public actor TransportSession {
         appleMediaGenerationSink = nil
         appleMediaSenderClockSink = nil
         appleRemoteDisplaySizeSink = nil
+        unreportedAppleRemoteDisplaySize = nil
         appleRemoteDisplayResizeSettledSink = nil
         await stopAppleMediaUDP()
         await tcp.close()
@@ -5398,9 +5406,11 @@ public actor TransportSession {
         }
         sentAppleVirtualDisplay = true
         emitAppleRemoteDisplayResizeSettled()
-        appleRemoteDisplaySizeSink?(
-            requested.pixelWidth,
-            requested.pixelHeight)
+        if let appleRemoteDisplaySizeSink {
+            appleRemoteDisplaySizeSink(requested.pixelWidth, requested.pixelHeight)
+        } else {
+            unreportedAppleRemoteDisplaySize = (requested.pixelWidth, requested.pixelHeight)
+        }
         log.info(
             "Requested Apple dynamic virtual display \(requested.pixelWidth)x"
                 + "\(requested.pixelHeight) pixels (\(requested.pointWidth)x"
