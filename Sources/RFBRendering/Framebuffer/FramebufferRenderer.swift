@@ -299,6 +299,8 @@ public final class FramebufferRenderer: @unchecked Sendable {
 
     /// Handle desktop resize.
     public func handleDesktopResize(width: UInt16, height: UInt16) {
+        guard width > 0, height > 0,
+              FramebufferSizeLimit.allows(width: Int(width), height: Int(height)) else { return }
         framebuffer.resize(width: Int(width), height: Int(height))
         surfacePool.markFullDirty(width: framebuffer.width, height: framebuffer.height)
     }
@@ -377,6 +379,7 @@ final class TightEncodingRenderer {
         to framebuffer: Framebuffer,
         pixelFormat: PixelFormat
     ) throws {
+        try FramebufferSizeLimit.check(width: rect.width, height: rect.height)
         var filter: UInt8 = 0
         if compression & 0x04 != 0 {
             guard offset < data.endIndex else {
@@ -469,6 +472,7 @@ final class TightEncodingRenderer {
         rect: FramebufferRect,
         to framebuffer: Framebuffer
     ) throws {
+        try FramebufferSizeLimit.check(width: rect.width, height: rect.height)
         guard let source = CGImageSourceCreateWithData(jpeg as CFData, nil),
               let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
             throw RenderingError.decompressionFailed("Invalid Tight JPEG image")
@@ -661,6 +665,7 @@ final class ZlibEncodingRenderer {
         to framebuffer: Framebuffer,
         pixelFormat: PixelFormat
     ) throws {
+        try FramebufferSizeLimit.check(width: rect.width, height: rect.height)
         // Zlib encoding wire format: 4-byte length prefix, then zlib-compressed raw pixel data
         guard data.count >= 4 else {
             throw RenderingError.insufficientData(expected: 4, got: data.count)
@@ -725,6 +730,7 @@ final class ZRLEEncodingRenderer {
         to framebuffer: Framebuffer,
         pixelFormat: PixelFormat
     ) throws {
+        try FramebufferSizeLimit.check(width: rect.width, height: rect.height)
         guard data.count >= 4 else {
             throw RenderingError.insufficientData(expected: 4, got: data.count)
         }

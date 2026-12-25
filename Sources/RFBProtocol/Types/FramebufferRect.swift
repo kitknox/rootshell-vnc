@@ -39,6 +39,9 @@ public struct FramebufferRect: Sendable, Equatable {
         self.height = try reader.readUInt16()
         let encodingRaw = try reader.readInt32()
         self.encoding = Encoding(rawValue: encodingRaw)
+        if isSuccessfulDesktopResize {
+            try FramebufferSizeLimit.check(width: width, height: height)
+        }
     }
 
     /// Total pixel count for this rectangle.
