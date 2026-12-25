@@ -193,6 +193,8 @@ public final class VideoStreamManager: @unchecked Sendable {
     private var fullFrameWidth = 0
     private var fullFrameHeight = 0
     private var codedBandHeight = 0
+    /// 0 until the stream says it.
+    private var codedWidth = 0
     private var expectedBandCount = 0
     private var presentationTimeline = HEVCPresentationTimeline()
     private var submittedFrameCount: UInt64 = 0
@@ -422,6 +424,19 @@ public final class VideoStreamManager: @unchecked Sendable {
         updateExpectedBandCountLocked()
     }
 
+    /// Report the size in the video stream again when the frame geometry is
+    /// another. A one-tile stream says its size only with its parameter sets,
+    /// so a desktop size handled after them would stay until the next ones.
+    /// Before the stream said its size there is nothing to do.
+    public func reportCodedGeometryIfDifferent() {
+        lock.lock()
+        let width = codedWidth, height = codedBandHeight
+        let differs = _isActive && !usesDecodingOrderNumbers && width > 0 && height > 0
+            && (width != fullFrameWidth || height != fullFrameHeight)
+        lock.unlock()
+        if differs { acceptCodedDimensions(width: width, height: height) }
+    }
+
     /// Reset only compressed-media state for a fresh negotiated AVC
     /// generation. The RFB connection, frame callback, geometry, feedback
     /// wiring, and liveness counters remain in place. Calling this on the
@@ -458,6 +473,7 @@ public final class VideoStreamManager: @unchecked Sendable {
         lastDecoderRebuildNanos = 0
         nonFatalDecodeFailureCount = 0
         codedBandHeight = 0
+        codedWidth = 0
         expectedBandCount = 0
         seenVideoSSRCs.removeAll()
         awaitingIRAP.removeAll()
@@ -1127,6 +1143,7 @@ public final class VideoStreamManager: @unchecked Sendable {
         fullFrameHeight = 0
         mediaGeneration = 0
         codedBandHeight = 0
+        codedWidth = 0
         expectedBandCount = 0
         seenVideoSSRCs.removeAll()
         awaitingIRAP.removeAll()
@@ -1471,6 +1488,7 @@ public final class VideoStreamManager: @unchecked Sendable {
         let callback: (@Sendable (VideoFrameGeometry) -> Void)?
         lock.lock()
         codedBandHeight = height
+        codedWidth = width
         if !usesDecodingOrderNumbers
             && (width != fullFrameWidth || height != fullFrameHeight) {
             fullFrameWidth = width
