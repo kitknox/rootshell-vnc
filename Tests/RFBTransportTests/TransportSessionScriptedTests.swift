@@ -525,6 +525,187 @@ final class TransportSessionScriptedTests: XCTestCase {
         await session.disconnect()
     }
 
+    func testDesktopSizeRetainsItsOrderRelativeToVirtualDisplayRequest() async throws {
+        let mac = await ScriptedHighPerformanceMac()
+        try await mac.session.connect()
+        _ = try await mac.session.requestRemoteDisplaySize(
+            pixelWidth: 5120, pixelHeight: 2880, pointWidth: 5120, pointHeight: 2880)
+        let resize = Self.framebufferUpdate([(
+            Self.rectangleHeader(x: 0, y: 0, width: 5120, height: 2880,
+                                 encoding: Encoding.desktopSize.rawValue),
+            Data()
+        )])
+        await mac.connection.enqueueServerBytes(resize)
+        try await mac.runMediaGeneration()
+        let requests = await mac.displayRequests(count: 1)
+        XCTAssertEqual(requests.count, 1)
+        await mac.connection.enqueueServerBytes(resize)
+
+        // Consume both identical announcements only after the request was sent.
+        let order = await Self.resizeGenerations(mac.session, count: 2)
+        await mac.session.disconnect()
+        XCTAssertEqual(order, [0, 1])
+    }
+
+    private func connectedVirtualDisplay() async throws -> ScriptedHighPerformanceMac {
+        let mac = await ScriptedHighPerformanceMac()
+        try await mac.session.connect()
+        _ = try await mac.session.requestRemoteDisplaySize(
+            pixelWidth: 2384, pixelHeight: 1456, pointWidth: 1192, pointHeight: 728)
+        try await mac.runMediaGeneration()
+        let requests = await mac.displayRequests(count: 1)
+        XCTAssertEqual(requests.count, 1)
+        try await mac.runMediaGeneration()
+        let settled = await mac.displayChangeSettles()
+        XCTAssertTrue(settled)
+        return mac
+    }
+
+    func testLateFirstDecoderUsesNegotiatedTilesWhileNextDisplayIsPending() async throws {
+        let mac = await ScriptedHighPerformanceMac()
+        try await mac.session.connect()
+        _ = try await mac.session.requestRemoteDisplaySize(
+            pixelWidth: 5120, pixelHeight: 2880, pointWidth: 5120, pointHeight: 2880)
+        try await mac.runMediaGeneration()
+        let requests = await mac.displayRequests(count: 1)
+        XCTAssertEqual(requests.count, 1)
+        let requested = await mac.session.currentAppleMediaTilesPerFrame
+        let initial = await mac.session.appleMediaDecoderTilesPerFrame
+        XCTAssertEqual(requested, 4)
+        XCTAssertEqual(initial, 1)
+        _ = try await mac.sendMediaMessageOne()
+        let replacement = await mac.session.appleMediaDecoderTilesPerFrame
+        XCTAssertEqual(replacement, 4)
+        await mac.session.disconnect()
+    }
+
+    func testLateDecoderDrainsOnlyPacketsFromCurrentNegotiation() async throws {
+        let mac = try await connectedVirtualDisplay()
+        // The scripted Mac sent SSRC 0x1001 and then 0x1002 before any
+        // decoder was installed. Only the second has current parameter sets.
+        let packets = AsyncStream<Data>.makeStream()
+        await mac.session.setAppleMediaRoutedRTPSink { data, _ in
+            packets.continuation.yield(data)
+        }
+        // Settlement tracks ingress. The startup reorder hold may still
+        // be running, so collect through delivery of the new source.
+        let sources = await Self.withTimeout(seconds: 2) {
+            var received: [UInt32] = []
+            for await packet in packets.stream {
+                let source = packet.dropFirst(8).prefix(4).reduce(UInt32(0)) { $0 << 8 | UInt32($1) }
+                received.append(source)
+                if source == 0x1002 { break }
+            }
+            return received
+        }
+        packets.continuation.finish()
+        XCTAssertEqual(sources, [0x1002])
+        await mac.session.disconnect()
+    }
+
+    func testRepeatedDecoderInstallDoesNotNotifyAudioOfGenerationChange() async throws {
+        let mac = try await connectedVirtualDisplay()
+        let events = AsyncStream<String>.makeStream()
+        let onChange: @Sendable (UInt64, Int) -> Void = { generation, tiles in
+            events.continuation.yield("change \(generation) \(tiles)")
+        }
+        await mac.session.setAppleMediaGenerationSink(onChange)
+        _ = try await mac.session.requestRemoteDisplaySize(
+            pixelWidth: 5120, pixelHeight: 2880, pointWidth: 5120, pointHeight: 2880)
+        for _ in 0..<2 {
+            await mac.session.installAppleMediaGenerationSink(
+                initializingDecoder: { generation, tiles in
+                    events.continuation.yield("decoder \(generation) \(tiles)")
+                },
+                onChange: onChange)
+        }
+        _ = try await mac.sendMediaMessageOne()
+        events.continuation.finish()
+        var observed: [String] = []
+        for await event in events.stream { observed.append(event) }
+        XCTAssertEqual(observed, ["decoder 2 1", "decoder 2 1", "change 3 4"])
+        await mac.session.disconnect()
+    }
+
+    private static func resizeGenerations(
+        _ session: TransportSession, count: Int
+    ) async -> [UInt64?]? {
+        await withTimeout(seconds: 3) {
+            var result: [UInt64?] = []
+            for await event in session.events {
+                guard case .framebufferUpdate(let rects) = event else { continue }
+                for (rect, _) in rects where rect.isSuccessfulDesktopResize {
+                    result.append(rect.virtualDisplayRequestGeneration)
+                }
+                try? await session.finishFramebufferUpdate()
+                if result.count == count { break }
+            }
+            return result
+        }
+    }
+
+    func testQueuedDisplayWriteDoesNotAdvanceIncomingResizeGeneration() async throws {
+        let mac = try await connectedVirtualDisplay()
+
+        await mac.connection.holdSends()
+        // If a regression causes parsing to issue another control write,
+        // release the writer so the assertions can fail instead of hanging.
+        let timeout = Task {
+            try await Task.sleep(for: .seconds(5))
+            await mac.connection.releaseSends()
+        }
+        defer { timeout.cancel() }
+        let input = Task { try await mac.session.sendKeyEvent(downFlag: false, key: 65) }
+        let held = await Self.waitUntil { await mac.connection.heldSendCount == 1 }
+        XCTAssertTrue(held)
+        let resize = Task {
+            try await mac.session.requestRemoteDisplaySize(
+                pixelWidth: 5120, pixelHeight: 2880, pointWidth: 5120, pointHeight: 2880)
+        }
+        let queued = await Self.waitUntil { await !mac.session.isAppleRemoteDisplayResizeSettled }
+        XCTAssertTrue(queued)
+        let currentTiles = await mac.session.currentAppleMediaTilesPerFrame
+        XCTAssertEqual(currentTiles, 1)
+        // No part of the resize command has reached the scripted Mac.
+        // Parse the old desktop while the unrelated input owns the writer.
+        let oldSize = Self.framebufferUpdate([(
+            Self.rectangleHeader(x: 0, y: 0, width: 2384, height: 1456,
+                                 encoding: Encoding.desktopSize.rawValue), Data()
+        )])
+        try await mac.session.ingestAppleDecryptedRFBPayload(oldSize)
+        await mac.connection.releaseSends()
+        try await input.value
+        _ = try await resize.value
+        let generations = await Self.resizeGenerations(mac.session, count: 1)
+        XCTAssertEqual(generations, [1])
+        XCTAssertEqual(mac.session.latestVirtualDisplayRequest?.generation, 2)
+        XCTAssertEqual(mac.session.latestVirtualDisplayRequest?.mediaGeneration, 3)
+        let nextTiles = await mac.session.currentAppleMediaTilesPerFrame
+        XCTAssertEqual(nextTiles, 4)
+        await mac.session.disconnect()
+    }
+
+    func testFragmentedDecryptedResizeKeepsGenerationAcrossDisplayRequests() async throws {
+        let mac = try await connectedVirtualDisplay()
+        XCTAssertEqual(mac.session.latestVirtualDisplayRequest?.generation, 1)
+
+        let resize = Self.rectangleHeader(
+            x: 0, y: 0, width: 2384, height: 1456, encoding: Encoding.desktopSize.rawValue)
+        let pixel = Self.rectangleHeader(
+            x: 0, y: 0, width: 1, height: 1, encoding: Encoding.raw.rawValue)
+        let batch = Self.framebufferUpdate([(resize, Data()), (pixel, Data(repeating: 0, count: 4))])
+        // The resize is complete, but the next rectangle needs one more byte.
+        try await mac.session.ingestAppleDecryptedRFBPayload(batch.dropLast())
+        _ = try await mac.session.requestRemoteDisplaySize(
+            pixelWidth: 5120, pixelHeight: 2880, pointWidth: 5120, pointHeight: 2880)
+        XCTAssertEqual(mac.session.latestVirtualDisplayRequest?.generation, 2)
+        // Finish the first batch and parse an identical new one in the same record.
+        try await mac.session.ingestAppleDecryptedRFBPayload(Data(batch.suffix(1)) + batch)
+        let generations = await Self.resizeGenerations(mac.session, count: 2)
+        await mac.session.disconnect()
+        XCTAssertEqual(generations, [1, 2])
+    }
+
     func testStagedRemoteDisplayRequestMarksResizeUnsettled() async throws {
         let states = LockedResizeSettledStates()
         let session = TransportSession(

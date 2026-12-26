@@ -18,6 +18,16 @@ public struct FramebufferRect: Sendable, Equatable {
     public let height: UInt16
     public let encoding: Encoding
 
+    /// Local delivery metadata for a single Apple virtual display. Zero is
+    /// the physical desktop, and nil leaves ordinary RFB updates unversioned.
+    package var virtualDisplayRequestGeneration: UInt64?
+
+    /// Equality describes the wire header independently of when it arrived.
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.x == rhs.x && lhs.y == rhs.y && lhs.width == rhs.width
+            && lhs.height == rhs.height && lhs.encoding == rhs.encoding
+    }
+
     /// The fixed wire size of a rectangle header.
     public static let wireSize = 12
 

@@ -1214,7 +1214,7 @@ public final class VNCSession {
     private var framebuffer: Framebuffer?
     private var renderer: FramebufferRenderer?
     var standardFramebufferSize: CGSize? { framebuffer?.size }
-    private var videoStreamManager: VideoStreamManager?
+    var videoStreamManager: VideoStreamManager?
     private var secondaryVideoStreamManager: VideoStreamManager?
     @ObservationIgnored
     private var primaryBandCoalescer: BandFrameCoalescer?
@@ -1230,6 +1230,21 @@ public final class VNCSession {
     private var remoteDisplayResizeTask: Task<Void, Never>?
     @ObservationIgnored
     private var lastRequestedClientDisplaySize: RemoteDisplaySize?
+    /// The latest request handled on the main actor. The transport can
+    /// already have sent a newer one while its size notification is queued.
+    @ObservationIgnored
+    private var appliedDisplayRequest: TransportSession.VirtualDisplayRequest?
+    /// A DesktopSize can reach the main actor before the matching send
+    /// notification, even before the control write returns.
+    @ObservationIgnored
+    private var confirmedDisplaySize: TransportSession.VirtualDisplayRequest?
+    private var latestVirtualDisplaySize: TransportSession.VirtualDisplayRequest? {
+        let request = transportSession?.latestVirtualDisplayRequest ?? appliedDisplayRequest
+        if let confirmedDisplaySize, confirmedDisplaySize.generation >= (request?.generation ?? 0) {
+            return confirmedDisplaySize
+        }
+        return request
+    }
     /// Most recent client viewport, retained across connections so Match Client
     /// can be staged before Apple media setup starts. Without this, the server
     /// begins by encoding the physical display and a remote phone must receive
@@ -3234,10 +3249,9 @@ public final class VNCSession {
         }
         if let width = outcome.resizedWidth,
            let height = outcome.resizedHeight {
-            await applyDesktopResizeMetadata(
-                width: width,
-                height: height,
-                resizeExistingRenderer: false)
+            await applyServerDesktopSize(
+                width: width, height: height,
+                requestGeneration: announcedResize?.virtualDisplayRequestGeneration)
         }
         // Delivery-time recheck: drain through the exact same coalescing
         // handoff slot as direct deliveries so path switches always present
@@ -3288,6 +3302,70 @@ public final class VNCSession {
         }
     }
 
+    /// A framebuffer batch can be overtaken by any number of display
+    /// requests. A current resize must stand even before its new video arrives.
+    func applyServerDesktopSize(
+        width: UInt16, height: UInt16, requestGeneration: UInt64? = nil
+    ) async {
+        let singleVirtualDisplay = isHighPerformanceMode && activeVideoDisplayCount == 1
+            && configuration.displaySizingMode == .matchClient
+        if singleVirtualDisplay, let requestGeneration {
+            let latest = latestVirtualDisplaySize
+            if let latest, requestGeneration < latest.generation {
+                // The lossless renderer already processed the obsolete DesktopSize.
+                await applyDesktopResizeMetadata(width: latest.width, height: latest.height)
+                return
+            }
+            if requestGeneration > 0, width > 0, height > 0 {
+                // A reply can beat the send completion. Fence both repeated
+                // parameter sets and callbacks already queued on this actor
+                // before yielding to the framebuffer renderer.
+                let active = transportSession?.activeVirtualDisplayRequest
+                let target: UInt64
+                if let active, active.generation == requestGeneration {
+                    target = active.mediaGeneration
+                } else if let latest, latest.generation == requestGeneration {
+                    target = latest.mediaGeneration
+                } else {
+                    target = (videoStreamManager?.currentMediaGeneration ?? 0) + 1
+                }
+                confirmedDisplaySize = (requestGeneration, width, height, target)
+                videoStreamManager?.expectVirtualDisplay(
+                    width: Int(width), height: Int(height), mediaGeneration: target, confirmed: true)
+                acceptsDeferredAppleDisplayGeometry = false
+                // The Mac may keep the previous canvas even though the
+                // transport has already installed a new decoder target.
+                await applyDesktopResizeMetadata(
+                    width: width, height: height,
+                    mediaDisplaySizeOverride: (Int(width), Int(height)),
+                    resizeExistingRenderer: false)
+                return
+            }
+        }
+        await applyDesktopResizeMetadata(
+            width: width, height: height, resizeExistingRenderer: false)
+        guard singleVirtualDisplay, let requestGeneration, requestGeneration == 0,
+              latestVirtualDisplaySize == nil,
+              let manager = videoStreamManager else { return }
+        // Read after the queued frame update, but defer all mutations until
+        // the request, stream and media generations have been checked.
+        let geometry = await withCheckedContinuation { continuation in
+            mediaQueue.async { continuation.resume(returning: manager.codedFrameGeometry) }
+        }
+        if let geometry {
+            await applyReplayedGeometry(geometry, from: manager, requestGeneration: requestGeneration)
+        }
+    }
+
+    func applyReplayedGeometry(
+        _ geometry: VideoFrameGeometry, from manager: VideoStreamManager, requestGeneration: UInt64
+    ) async {
+        guard (latestVirtualDisplaySize?.generation ?? 0) == requestGeneration,
+              manager.codedFrameGeometry == geometry,
+              geometry.width != framebufferWidth || geometry.height != framebufferHeight else { return }
+        await applyMediaStreamGeometry(geometry, from: manager)
+    }
+
     /// Apply one live geometry transition to every consumer of framebuffer
     /// dimensions. The media stream remains connected; new SPS/PPS parameter
     /// sets reconfigure the public VideoToolbox session when they arrive.
@@ -3300,12 +3378,13 @@ public final class VNCSession {
         let newWidth = Int(width)
         let newHeight = Int(height)
         guard newWidth > 0, newHeight > 0 else { return }
-        let geometryChanged = await applyStandardFramebufferGeometry(
+        guard let geometryChanged = await applyStandardFramebufferGeometry(
             width: width,
             height: height,
-            resizeExistingRenderer: resizeExistingRenderer)
+            resizeExistingRenderer: resizeExistingRenderer) else { return }
         guard geometryChanged || mediaDisplaySizeOverride != nil else { return }
-        let twoDisplaySizes = await twoVirtualDisplaySizes(from: transportSession)
+        let twoDisplaySizes = configuration.displayCount > 1
+            ? await twoVirtualDisplaySizes(from: transportSession) : nil
 
         func mediaDisplaySize(at index: Int) -> (width: Int, height: Int) {
             if let twoDisplaySizes, twoDisplaySizes.indices.contains(index) {
@@ -3367,12 +3446,14 @@ public final class VNCSession {
     /// state, and cursor decoding synchronized without changing video decoder
     /// geometry. The physical All Displays media path needs this separation:
     /// its framebuffer is the display union while its codec raster may not be.
+    /// Returns nil if superseded while the render queue was busy. Even a
+    /// media size override must stop in that case, unlike a same-size update.
     @discardableResult
     private func applyStandardFramebufferGeometry(
         width: UInt16,
         height: UInt16,
         resizeExistingRenderer: Bool = true
-    ) async -> Bool {
+    ) async -> Bool? {
         let newWidth = Int(width)
         let newHeight = Int(height)
         guard newWidth > 0, newHeight > 0,
@@ -3419,15 +3500,15 @@ public final class VNCSession {
         }
         guard sequence == standardFramebufferGeometrySequence,
               presentationGeneration == framebufferPresentationGeneration else {
-            return false
+            return nil
         }
         if let installation {
-            guard renderer == nil else { return false }
+            guard renderer == nil else { return nil }
             framebuffer = installation.0
             renderer = installation.1
             logger.info("Installed framebuffer at \(newWidth)x\(newHeight)")
         } else {
-            guard renderer === existingRenderer else { return false }
+            guard renderer === existingRenderer else { return nil }
         }
         if geometryChanged {
             logger.info(
@@ -3442,10 +3523,26 @@ public final class VNCSession {
     }
 
     func applyRequestedRemoteDisplayGeometry(_ requested: RemoteDisplaySize) async {
+        let nextMedia = (videoStreamManager?.currentMediaGeneration ?? 0) + 1
+        await applyRequestedRemoteDisplayGeometry(
+            width: requested.pixelWidth, height: requested.pixelHeight,
+            request: ((appliedDisplayRequest?.generation ?? 0) + 1,
+                      requested.pixelWidth, requested.pixelHeight, nextMedia))
+    }
+
+    private func applyRequestedRemoteDisplayGeometry(
+        width: UInt16, height: UInt16, request: TransportSession.VirtualDisplayRequest?
+    ) async {
+        if let request {
+            guard request.generation > (appliedDisplayRequest?.generation ?? 0),
+                  request.generation >= (latestVirtualDisplaySize?.generation ?? 0) else { return }
+            appliedDisplayRequest = request
+            if confirmedDisplaySize?.generation == request.generation { return }
+            videoStreamManager?.expectVirtualDisplay(
+                width: Int(width), height: Int(height), mediaGeneration: request.mediaGeneration)
+        }
         acceptsDeferredAppleDisplayGeometry = false
-        await applyDesktopResizeMetadata(
-            width: requested.pixelWidth,
-            height: requested.pixelHeight)
+        await applyDesktopResizeMetadata(width: width, height: height)
     }
 
     /// Apply the full-frame dimensions carried by the one-tile HEVC format.
@@ -3474,6 +3571,11 @@ public final class VNCSession {
     }
 
     func applyAcceptedMediaStreamGeometry(_ codedGeometry: VideoFrameGeometry) async {
+        // A notification already queued before the display write can arrive
+        // while its old stream is still active. The replacement's media
+        // generation is the earliest format that can describe the new canvas.
+        if let request = latestVirtualDisplaySize,
+           codedGeometry.mediaGeneration < request.mediaGeneration { return }
         let geometry = unpaddedMediaGeometry(codedGeometry)
         guard geometry.width > 0, geometry.height > 0,
               geometry.width <= Int(UInt16.max),
@@ -4719,10 +4821,7 @@ public final class VNCSession {
         }
         if let width = effects.resizedWidth,
            let height = effects.resizedHeight {
-            await applyDesktopResizeMetadata(
-                width: width,
-                height: height,
-                resizeExistingRenderer: false)
+            await applyServerDesktopSize(width: width, height: height)
         }
         applyCursorUpdate(effects.cursorUpdate)
     }
@@ -4811,6 +4910,8 @@ public final class VNCSession {
     /// the replacement generation establishes complete initial coverage.
     private func invalidateStandardFramebufferPresentation() {
         framebufferPresentationGeneration &+= 1
+        appliedDisplayRequest = nil
+        confirmedDisplaySize = nil
         deferredFramebufferRects.removeAll(keepingCapacity: true)
         deferredFramebufferBytes = 0
         standardPipeline.invalidate(newGeneration: framebufferPresentationGeneration)
@@ -5280,6 +5381,10 @@ public final class VNCSession {
             if let twoDisplaySizes, twoDisplaySizes.indices.contains(index) {
                 return twoDisplaySizes[index]
             }
+            if activeVideoDisplayCount == 1, configuration.displaySizingMode == .matchClient,
+               let size = latestVirtualDisplaySize {
+                return (Int(size.width), Int(size.height))
+            }
             if index == 0,
                activeVideoDisplayCount == 1,
                configuration.displaySizingMode != .matchClient,
@@ -5306,15 +5411,15 @@ public final class VNCSession {
             }
             return (fallbackWidth, fallbackHeight)
         }
-        let primarySize = displaySize(at: 0)
-        let width = primarySize.width
-        let height = primarySize.height
-        let initialTileCount = await originatingTransport?.currentAppleMediaTilesPerFrame
+        let initialTileCount = await originatingTransport?.appleMediaDecoderTilesPerFrame
             ?? Int(AppleMediaVideoMode.negotiatedTilesPerFrame)
         guard transportSession === originatingTransport,
               videoStreamManager === manager else {
             return
         }
+        let primarySize = displaySize(at: 0)
+        let width = primarySize.width
+        let height = primarySize.height
         videoBandRenderer.setScreenSize(width: width, height: height)
         videoBandRenderer.configureExpectedBandCount(initialTileCount)
 
@@ -5362,6 +5467,14 @@ public final class VNCSession {
             numberOfTiles: initialTileCount,
             frameCallback: callback
         )
+        // startStream clears the previous decoder's geometry fence. Restore
+        // it before any buffered packets can reach this replacement.
+        if activeVideoDisplayCount == 1, configuration.displaySizingMode == .matchClient,
+           let size = latestVirtualDisplaySize {
+            manager.expectVirtualDisplay(
+                width: Int(size.width), height: Int(size.height),
+                mediaGeneration: size.mediaGeneration)
+        }
 
         let secondaryManager: VideoStreamManager?
         let secondaryCoalescer: BandFrameCoalescer?
@@ -5655,19 +5768,8 @@ public final class VNCSession {
                     Task { await transport.requestVideoKeyframe(ssrc: failure.ssrc, display: 1) }
                 }
             }
-            if let playbackSynchronizer {
-                await transport.setAppleMediaSenderClockSink {
-                    [weak playbackSynchronizer] mapping in
-                    playbackSynchronizer?.noteSenderClock(mapping)
-                }
-            } else {
-                await transport.setAppleMediaSenderClockSink(nil)
-            }
-            await transport.setAppleMediaGenerationSink {
+            let prepareDecoder: @Sendable (UInt64, Int) -> Void = {
                 [weak self, weak transport, sinkManager] generation, numberOfTiles in
-                playbackSynchronizer?.reset()
-                videoPacketCoalescer.discardPending()
-                secondaryVideoPacketCoalescer?.discardPending()
                 queue.async { [weak self, weak transport, sinkManager] in
                     sinkManager.prepareForStreamReconfiguration(
                         mediaGeneration: generation,
@@ -5748,18 +5850,36 @@ public final class VNCSession {
                         }
                     }
                 }
-                // A media generation installs fresh SRTP keys for audio as
-                // well as video. Reset once at that real codec boundary; the
-                // repeated stream-offer path above intentionally does not.
+            }
+            await transport.installAppleMediaGenerationSink(
+                initializingDecoder: prepareDecoder
+            ) { generation, numberOfTiles in
+                // Only a new negotiation retires the audio timeline. An offer
+                // can replace the decoder while playback and clocks stay live.
+                playbackSynchronizer?.reset()
+                videoPacketCoalescer.discardPending()
+                secondaryVideoPacketCoalescer?.discardPending()
+                prepareDecoder(generation, numberOfTiles)
                 sinkAudioPlayer?.reset()
             }
-            await transport.setAppleRemoteDisplaySizeSink { [weak self] width, height in
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    self.acceptsDeferredAppleDisplayGeometry = false
-                    await self.applyDesktopResizeMetadata(
-                        width: width,
-                        height: height)
+            if let playbackSynchronizer {
+                await transport.setAppleMediaSenderClockSink {
+                    [weak playbackSynchronizer] mapping in
+                    playbackSynchronizer?.noteSenderClock(mapping)
+                }
+            } else {
+                await transport.setAppleMediaSenderClockSink(nil)
+            }
+            await transport.setAppleRemoteDisplaySizeSink { [weak self, weak transport, weak sinkManager] width, height in
+                let request = transport?.latestVirtualDisplayRequest
+                if let request {
+                    sinkManager?.expectVirtualDisplay(
+                        width: Int(width), height: Int(height), mediaGeneration: request.mediaGeneration)
+                }
+                Task { @MainActor in
+                    guard let self, let transport, self.transportSession === transport else { return }
+                    await self.applyRequestedRemoteDisplayGeometry(
+                        width: width, height: height, request: request)
                 }
             }
             // Scoped to this offer: the transport detaches the sink when it

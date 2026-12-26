@@ -1,6 +1,7 @@
 import Foundation
 import RFBProtocol
 import Security
+import Synchronization
 
 /// Login-window and console state published by Apple's DisplayInfo2 extension.
 public struct AppleRemoteSessionState: Sendable, Equatable {
@@ -437,6 +438,33 @@ public actor TransportSession {
     private var appleMediaSenderClockSink:
         (@Sendable (AppleMediaSenderClockMapping) -> Void)?
     private var appleRemoteDisplaySizeSink: (@Sendable (UInt16, UInt16) -> Void)?
+    package typealias VirtualDisplayRequest = (
+        generation: UInt64, width: UInt16, height: UInt16, mediaGeneration: UInt64
+    )
+    /// Reserve a unique number before the write suspends. A failed write
+    /// restores the prior active generation without recycling the number.
+    private var nextDisplayRequestGeneration: UInt64 = 0
+    private var displayRequestGeneration: UInt64 = 0
+    /// Coalesce against this request while it waits behind other control
+    /// traffic. It has no effect on incoming geometry until its write starts.
+    private var queuedVirtualDisplay: PendingRemoteDisplaySize?
+    private var changingVirtualDisplay: Bool {
+        queuedVirtualDisplay != nil || appleDisplayReconfigurationGeneration != nil
+    }
+    /// A reply can precede send completion. Keep the serialized write visible
+    /// for matching that reply without treating a failed write as sent.
+    private nonisolated let displayRequests = Mutex<(
+        sent: VirtualDisplayRequest?, writing: VirtualDisplayRequest?
+    )>((nil, nil))
+    package nonisolated var latestVirtualDisplayRequest: VirtualDisplayRequest? {
+        displayRequests.withLock { $0.sent }
+    }
+    package nonisolated var activeVirtualDisplayRequest: VirtualDisplayRequest? {
+        displayRequests.withLock { $0.writing ?? $0.sent }
+    }
+    /// A requested size that no sink has seen yet. The request can go out while
+    /// the session still prepares the video stream, before it sets the sink.
+    private var unreportedAppleRemoteDisplaySize: VirtualDisplayRequest?
     private var appleRemoteDisplayResizeSettledSink:
         (@Sendable (Bool) -> Void)?
     private var activeAppleMediaTilesPerFrame = Int(
@@ -623,10 +651,16 @@ public actor TransportSession {
     private var appleDisplaySwitchGeneration: UInt64 = 0
     private var sentAppleMediaAutoFrameUpdate = false
     private var appleMediaGenerationTracker = AppleMediaNegotiationGenerationTracker()
+    // The next display write can change the requested tile count before
+    // the current media generation has been replaced.
+    private var negotiatedMediaTilesPerFrame = 1
     private var acceptedAppleMediaStream = false
     private var drainedAppleMediaControlBytes = 0
     private var appleMediaControlBuffer = Data()
     private var appleDecryptedRFBBuffer = Data()
+    /// A partially received framebuffer update is reparsed from byte zero.
+    /// Keep its original request generation until consumed or discarded.
+    private var decryptedUpdateRequestGeneration: UInt64?
 
     // MARK: Liveness accounting
     //
@@ -1745,6 +1779,13 @@ public actor TransportSession {
         activeAppleMediaTilesPerFrame
     }
 
+    /// Buffered RTP still belongs to the negotiated stream while a display
+    /// request is configuring a different tile count for the next offer.
+    package var appleMediaDecoderTilesPerFrame: Int {
+        appleMediaGenerationTracker.generation == 0
+            ? activeAppleMediaTilesPerFrame : negotiatedMediaTilesPerFrame
+    }
+
     /// Whether the Mac's capture is too large for one picture, the only case in
     /// which a one-picture stream without video should retry with four tiles.
     public var appleMediaCaptureExceedsOnePicture: Bool {
@@ -1758,6 +1799,19 @@ public actor TransportSession {
         _ sink: (@Sendable (UInt64, Int) -> Void)?
     ) {
         appleMediaGenerationSink = sink
+    }
+
+    /// Register for future transitions and initialize a late decoder in one
+    /// actor turn, before any buffered video can drain to it.
+    package func installAppleMediaGenerationSink(
+        initializingDecoder initialize: @Sendable (UInt64, Int) -> Void,
+        onChange: @escaping @Sendable (UInt64, Int) -> Void
+    ) {
+        appleMediaGenerationSink = onChange
+        // A delayed offer handler starts its manager at generation one.
+        if appleMediaGenerationTracker.generation > 1 {
+            initialize(appleMediaGenerationTracker.generation, negotiatedMediaTilesPerFrame)
+        }
     }
 
     public func setAppleMediaSenderClockSink(
@@ -1780,6 +1834,10 @@ public actor TransportSession {
         _ sink: (@Sendable (UInt16, UInt16) -> Void)?
     ) {
         appleRemoteDisplaySizeSink = sink
+        if let sink, let size = unreportedAppleRemoteDisplaySize {
+            unreportedAppleRemoteDisplaySize = nil
+            sink(size.width, size.height)
+        }
     }
 
     /// Reports whether every staged Apple virtual-display request has reached
@@ -1937,7 +1995,7 @@ public actor TransportSession {
         guard virtualDisplayHDR != enabled else { return false }
         virtualDisplayHDR = enabled
         log.info("Virtual display HDR \(enabled ? "on" : "off") requested")
-        guard let base = pendingRemoteDisplaySize ?? lastSentRemoteDisplaySize else {
+        guard let base = pendingRemoteDisplaySize ?? queuedVirtualDisplay ?? lastSentRemoteDisplaySize else {
             return false
         }
         do {
@@ -1995,7 +2053,7 @@ public actor TransportSession {
             pointWidth: pointWidth,
             pointHeight: pointHeight,
             hdr: virtualDisplayHDR)
-        guard requested != lastSentRemoteDisplaySize else {
+        guard requested != (queuedVirtualDisplay ?? lastSentRemoteDisplaySize) else {
             // Returning to the size already sent drops a queued newer one.
             pendingRemoteDisplaySize = nil
             emitAppleRemoteDisplayResizeSettled()
@@ -2035,7 +2093,7 @@ public actor TransportSession {
                         + "until initial Apple media negotiation completes")
                 return .appleVirtualDisplay
             }
-            if appleDisplayReconfigurationGeneration != nil {
+            if changingVirtualDisplay {
                 log.info(
                     "Coalescing virtual display \(pixelWidth)x\(pixelHeight) "
                         + "while media reconfiguration is in flight")
@@ -2089,6 +2147,8 @@ public actor TransportSession {
         appleMediaGenerationSink = nil
         appleMediaSenderClockSink = nil
         appleRemoteDisplaySizeSink = nil
+        unreportedAppleRemoteDisplaySize = nil
+        displayRequests.withLock { $0 = (nil, nil) }
         appleRemoteDisplayResizeSettledSink = nil
         await stopAppleMediaUDP()
         await tcp.close()
@@ -3030,7 +3090,25 @@ public actor TransportSession {
         continuation?.finish()
     }
 
+    private func readFramebufferRect(
+        from reader: inout MessageReader, requestGeneration: UInt64
+    ) throws -> FramebufferRect {
+        var rect = try FramebufferRect(reader: &reader)
+        if rect.isSuccessfulDesktopResize, requestAppleMediaStream,
+           requestsVirtualDisplays, requestedDisplayCount == 1,
+           usesAppleVirtualDisplays {
+            rect.virtualDisplayRequestGeneration = requestGeneration
+        }
+        return rect
+    }
+
+    private func isCurrentResize(_ rect: FramebufferRect) -> Bool {
+        guard let generation = rect.virtualDisplayRequestGeneration else { return true }
+        return generation >= displayRequestGeneration
+    }
+
     private func handleFramebufferUpdate() async throws {
+        let requestGeneration = displayRequestGeneration
         let transferStart = DispatchTime.now().uptimeNanoseconds
         readingFramebufferUpdate = true
         defer { readingFramebufferUpdate = false }
@@ -3050,7 +3128,7 @@ public actor TransportSession {
         for _ in 0..<rectCount {
             let rectData = try await readControlChannel(exactly: FramebufferRect.wireSize)
             var reader = MessageReader(data: rectData)
-            let rect = try FramebufferRect(reader: &reader)
+            let rect = try readFramebufferRect(from: &reader, requestGeneration: requestGeneration)
 
             // TightVNC-compatible servers may declare 0xffff rectangles and
             // terminate the update with LastRect. It is header-only and must
@@ -3414,7 +3492,7 @@ public actor TransportSession {
             }
         }
 
-        if let resize = pendingResize {
+        if let resize = pendingResize, isCurrentResize(resize) {
             usesDeferredAppleDisplayLayout = false
             try await acceptFramebufferResize(width: resize.width, height: resize.height)
             if fullFramebufferRequestPending, appleAutoUpdateActive {
@@ -4154,6 +4232,7 @@ public actor TransportSession {
                     drainedAppleMediaControlBytes = 0
                     appleMediaControlBuffer.removeAll(keepingCapacity: true)
                     appleDecryptedRFBBuffer.removeAll(keepingCapacity: true)
+                    decryptedUpdateRequestGeneration = nil
                 }
                 emittedAppleMediaControlDiagnostics = 0
                 appleMediaServerPacketID = 0
@@ -4213,7 +4292,7 @@ public actor TransportSession {
             return
         }
         guard !isDisconnecting,
-              appleDisplayReconfigurationGeneration == nil,
+              !changingVirtualDisplay,
               let pendingRemoteDisplaySize,
               pendingRemoteDisplaySize != lastSentRemoteDisplaySize,
               usesAppleVirtualDisplays else { return }
@@ -4231,7 +4310,7 @@ public actor TransportSession {
     }
 
     private func applyQueuedVirtualDisplayAfterMediaReady() async {
-        guard appleDisplayReconfigurationGeneration == nil,
+        guard !changingVirtualDisplay,
               let pendingRemoteDisplaySize,
               pendingRemoteDisplaySize != lastSentRemoteDisplaySize else { return }
         do {
@@ -5353,60 +5432,78 @@ public actor TransportSession {
                     + "\(requested.pointHeight) points)")
             return
         }
-        let previousCaptureLumaSamples = appleMediaActiveCaptureLumaSamples
-        let previousTilesPerFrame = activeAppleMediaTilesPerFrame
-        let requestedDisplayLumaSamples = Int(requested.pixelWidth)
-            * Int(requested.pixelHeight)
-        appleMediaActiveCaptureLumaSamples = requestedDisplayLumaSamples
-        // Keep decoder packetization aligned with the replacement capture
-        // graph, not the physical topology that generation one is retiring.
-        activeAppleMediaTilesPerFrame = selectedAppleMediaTilesPerFrame(
-            pixelWidth: Int(requested.pixelWidth),
-            pixelHeight: Int(requested.pixelHeight))
-        // The Apple media re-offer that follows command 29 is generated from
-        // these session dimensions. ServerInit is not repeated for a virtual
-        // display change, so retaining the physical framebuffer here would
-        // advertise decoder geometry for the retired capture source.
-        let previousWidth = fbWidth
-        let previousHeight = fbHeight
-        let previousDisplayCount = appleMediaDisplayCount
-        fbWidth = requested.pixelWidth
-        fbHeight = requested.pixelHeight
-        appleMediaDisplayCount = 1
-        if requestAppleMediaStream {
-            appleDisplayReconfigurationGeneration =
-                appleMediaGenerationTracker.generation &+ 1
-            sentAppleMediaReconfigurationRequest = false
-        }
-        // Mark the change in flight before the write suspends. A request that
-        // arrives meanwhile is then compared with this one, not with the
-        // display being replaced, and queues behind it instead of being lost.
-        let previousSent = lastSentRemoteDisplaySize
-        lastSentRemoteDisplaySize = requested
+        // Reserve an ID while waiting for the control writer, but keep
+        // received rectangles and the capture profile on the previous display.
+        nextDisplayRequestGeneration += 1
+        let generation = nextDisplayRequestGeneration
+        queuedVirtualDisplay = requested
         pendingRemoteDisplaySize = nil
-        let controlPrefix = holdAbsoluteControlForDisplayChange()
+        var previous: (
+            width: UInt16, height: UInt16, count: Int, luma: Int, tiles: Int,
+            generation: UInt64, request: PendingRemoteDisplaySize?
+        )?
         do {
-            try await sendClientPayload(controlPrefix + message.serialize())
+            try await sendClientPayload { [self] in
+                // Called after earlier writes finish, before tcp.send can
+                // suspend. The Mac may reply before that send returns.
+                previous = (
+                    fbWidth, fbHeight, appleMediaDisplayCount, appleMediaActiveCaptureLumaSamples,
+                    activeAppleMediaTilesPerFrame, displayRequestGeneration, lastSentRemoteDisplaySize)
+                queuedVirtualDisplay = nil
+                displayRequestGeneration = generation
+                lastSentRemoteDisplaySize = requested
+                let targetMediaGeneration = appleMediaGenerationTracker.generation + 1
+                displayRequests.withLock {
+                    $0.writing = (generation, requested.pixelWidth, requested.pixelHeight,
+                                  targetMediaGeneration)
+                }
+                appleDisplayReconfigurationGeneration = targetMediaGeneration
+                sentAppleMediaReconfigurationRequest = false
+
+                // The next AVC offer uses these dimensions. ServerInit is
+                // never repeated when the virtual display replaces the desktop.
+                fbWidth = requested.pixelWidth
+                fbHeight = requested.pixelHeight
+                appleMediaDisplayCount = 1
+                appleMediaActiveCaptureLumaSamples = Int(fbWidth) * Int(fbHeight)
+                activeAppleMediaTilesPerFrame = selectedAppleMediaTilesPerFrame(
+                    pixelWidth: Int(fbWidth), pixelHeight: Int(fbHeight))
+                return holdAbsoluteControlForDisplayChange() + message.serialize()
+            }
         } catch {
-            fbWidth = previousWidth
-            fbHeight = previousHeight
-            appleMediaDisplayCount = previousDisplayCount
-            appleMediaActiveCaptureLumaSamples = previousCaptureLumaSamples
-            activeAppleMediaTilesPerFrame = previousTilesPerFrame
-            appleDisplayReconfigurationGeneration = nil
-            if lastSentRemoteDisplaySize == requested {
-                lastSentRemoteDisplaySize = previousSent
+            if let previous {
+                guard displayRequestGeneration == generation else { throw error }
+                displayRequests.withLock { $0.writing = nil }
+                displayRequestGeneration = previous.generation
+                fbWidth = previous.width
+                fbHeight = previous.height
+                appleMediaDisplayCount = previous.count
+                appleMediaActiveCaptureLumaSamples = previous.luma
+                activeAppleMediaTilesPerFrame = previous.tiles
+                appleDisplayReconfigurationGeneration = nil
+                lastSentRemoteDisplaySize = previous.request
+            } else {
+                // An earlier control write failed before our builder ran.
+                queuedVirtualDisplay = nil
             }
             if pendingRemoteDisplaySize == nil {
                 pendingRemoteDisplaySize = requested
             }
             throw error
         }
+        let completed = displayRequests.withLock { state -> VirtualDisplayRequest? in
+            guard let writing = state.writing, writing.generation == generation else { return nil }
+            state = (writing, nil)
+            return writing
+        }
+        guard let sent = completed else { return }
         sentAppleVirtualDisplay = true
         emitAppleRemoteDisplayResizeSettled()
-        appleRemoteDisplaySizeSink?(
-            requested.pixelWidth,
-            requested.pixelHeight)
+        if let appleRemoteDisplaySizeSink {
+            appleRemoteDisplaySizeSink(sent.width, sent.height)
+        } else {
+            unreportedAppleRemoteDisplaySize = sent
+        }
         log.info(
             "Requested Apple dynamic virtual display \(requested.pixelWidth)x"
                 + "\(requested.pixelHeight) pixels (\(requested.pointWidth)x"
@@ -5419,7 +5516,7 @@ public actor TransportSession {
     /// race their main-actor delivery; this is the authoritative answer.
     public var isAppleRemoteDisplayResizeSettled: Bool {
         pendingRemoteDisplaySize == nil
-            && appleDisplayReconfigurationGeneration == nil
+            && !changingVirtualDisplay
             && awaitedStandardVirtualDisplay == nil
     }
 
@@ -5737,22 +5834,22 @@ public actor TransportSession {
     private func sendAppleMediaControlPayload(
         building build: () throws -> Data
     ) async throws {
-        if let channel = appleMediaComCryptionChannel {
-            try await sendControlChannel { [self] in
-                // Build and encrypt at our turn, with the channel current then.
-                let payload = try build()
-                dumpAppleMediaClientRecordIfRequested(payload)
-                let current = appleMediaComCryptionChannel ?? channel
-                var framed = Data()
-                appleMediaClientPacketID = try current.appendFramedRecords(
-                    of: payload, firstPacketID: appleMediaClientPacketID, to: &framed)
-                traceAppleMediaClientFrame(label: "client ComCryption frame", payload: payload, framed: framed)
-                return framed
-            }
-            return
+        // Even plain media control must build at the serialized write
+        // boundary. Some builders activate a new display request generation.
+        try await sendControlChannel { [self] in
+            try frameAppleMediaControlPayload(build())
         }
-        let payload = try build()
+    }
+
+    private func frameAppleMediaControlPayload(_ payload: Data) throws -> Data {
         dumpAppleMediaClientRecordIfRequested(payload)
+        if let channel = appleMediaComCryptionChannel {
+            var framed = Data()
+            appleMediaClientPacketID = try channel.appendFramedRecords(
+                of: payload, firstPacketID: appleMediaClientPacketID, to: &framed)
+            traceAppleMediaClientFrame(label: "client ComCryption frame", payload: payload, framed: framed)
+            return framed
+        }
 
         if appleEncryptedControlChannel == nil,
            stateMachine.selectedSecurityType != .vncAuthentication,
@@ -5767,8 +5864,7 @@ public actor TransportSession {
             // explicitly negotiated.
             traceAppleMediaClientPayload(
                 label: "client plaintext media control", payload: payload)
-            try await sendControlChannel(payload)
-            return
+            return payload
         }
 
         let encrypted = try channel.encrypt(payload)
@@ -5782,7 +5878,7 @@ public actor TransportSession {
         framed.append(UInt8(encrypted.count & 0xFF))
         framed.append(encrypted)
         traceAppleMediaClientFrame(label: "client AES frame", payload: payload, framed: framed)
-        try await sendControlChannel(framed)
+        return framed
     }
 
     private nonisolated func traceAppleMediaClientPayload(label: String, payload: Data) {
@@ -5969,6 +6065,7 @@ public actor TransportSession {
                     + "(\(appleDecryptedRFBBuffer.count) buffered); "
                     + "discarding to restore progress")
             appleDecryptedRFBBuffer.removeAll(keepingCapacity: false)
+            decryptedUpdateRequestGeneration = nil
         }
     }
 
@@ -6071,6 +6168,8 @@ public actor TransportSession {
     }
 
     private func drainAppleDecryptedFramebufferUpdate() async throws -> Bool {
+        let requestGeneration = decryptedUpdateRequestGeneration ?? displayRequestGeneration
+        decryptedUpdateRequestGeneration = requestGeneration
         let base = appleDecryptedRFBBuffer.startIndex
         guard base + 4 <= appleDecryptedRFBBuffer.endIndex else { return false }
 
@@ -6084,7 +6183,7 @@ public actor TransportSession {
         for _ in 0..<rectCount {
             guard offset + FramebufferRect.wireSize <= appleDecryptedRFBBuffer.endIndex else { return false }
             var reader = MessageReader(data: Data(appleDecryptedRFBBuffer[offset..<offset + FramebufferRect.wireSize]))
-            let rect = try FramebufferRect(reader: &reader)
+            let rect = try readFramebufferRect(from: &reader, requestGeneration: requestGeneration)
             offset += FramebufferRect.wireSize
 
             let pixelDataLength: Int
@@ -6174,6 +6273,7 @@ public actor TransportSession {
                             + "\(rect.width)x\(rect.height); "
                             + "dropping \(appleDecryptedRFBBuffer.count) buffered bytes to resynchronize")
                     appleDecryptedRFBBuffer.removeAll(keepingCapacity: true)
+                    decryptedUpdateRequestGeneration = nil
                 }
                 return false
             }
@@ -6214,7 +6314,8 @@ public actor TransportSession {
         }
 
         appleDecryptedRFBBuffer.removeSubrange(base..<offset)
-        if let resize = pendingResize {
+        decryptedUpdateRequestGeneration = nil
+        if let resize = pendingResize, isCurrentResize(resize) {
             usesDeferredAppleDisplayLayout = false
             try await acceptFramebufferResize(width: resize.width, height: resize.height)
         }
@@ -7431,6 +7532,8 @@ public actor TransportSession {
     private func beginAppleMediaGeneration(
         _ transition: AppleMediaNegotiationGenerationTracker.Transition
     ) {
+        negotiatedMediaTilesPerFrame = activeAppleMediaTilesPerFrame
+        appleMediaPacketHandoff.discardBufferedPackets()
         sentAppleMediaServerConfiguration = false
         sentAppleMediaPostAnswerViewerInfo = false
         sentAppleMediaInitialSetDisplay = false
@@ -7510,7 +7613,7 @@ public actor TransportSession {
                 "Beginning in-session Apple media generation \(transition.generation)")
             appleMediaGenerationSink?(
                 transition.generation,
-                activeAppleMediaTilesPerFrame)
+                negotiatedMediaTilesPerFrame)
         }
     }
 

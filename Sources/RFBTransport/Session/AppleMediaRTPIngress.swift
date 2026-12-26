@@ -420,6 +420,12 @@ struct AppleMediaPacketHandoff {
         sink = nil
         batchSink = nil
         batchSinkRetiresOnStreamOffer = false
+        discardBufferedPackets()
+    }
+
+    /// A negotiation retires the backlog and its loss accounting. Only a
+    /// stream offer or explicit teardown can retire the installed sink.
+    mutating func discardBufferedPackets() {
         pending.removeAll(keepingCapacity: false)
         pendingBytes = 0
         overflowed = false

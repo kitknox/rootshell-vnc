@@ -1084,6 +1084,86 @@ final class HighPerformanceOptimizationTests: XCTestCase {
         XCTAssertNotEqual(first, second)
     }
 
+    /// The desktop size of the Mac's own screen, handled after the virtual
+    /// display's stream started.
+    func testALateDesktopSizeIsPutRightByTheStream() {
+        let manager = VideoStreamManager()
+        let reported = LockedGeometries()
+        manager.onFrameGeometryChange = { reported.append($0) }
+        func start(tiles: Int) {
+            manager.startStream(
+                streamID: 1, width: 2384, height: 1456,
+                usesDecodingOrderNumbers: tiles > 1, numberOfTiles: tiles) { _, _ in }
+        }
+        start(tiles: 1)
+        defer { manager.stopStream() }
+        // Before the stream says its size: nothing is known, so nothing is said.
+        manager.updateFrameGeometry(width: 5120, height: 2880)
+        manager.reportCodedGeometryIfDifferent()
+        XCTAssertTrue(reported.sizes.isEmpty)
+        _ = manager.acceptCodedDimensions(width: 2384, height: 1456)
+        XCTAssertEqual(reported.sizes, [CGSize(width: 2384, height: 1456)])
+
+        manager.reportCodedGeometryIfDifferent()
+        XCTAssertEqual(reported.sizes.count, 1, "the same size is not reported again")
+
+        manager.updateFrameGeometry(width: 5120, height: 2880)
+        manager.reportCodedGeometryIfDifferent()
+        XCTAssertEqual(reported.sizes.count, 2)
+        XCTAssertEqual(reported.sizes.last, CGSize(width: 2384, height: 1456))
+        XCTAssertEqual(manager.frameGeometrySnapshot.width, 2384)
+
+        // The coded size of a tiled stream is one band, not the screen.
+        start(tiles: 4)
+        _ = manager.acceptCodedDimensions(width: 5120, height: 720)
+        manager.updateFrameGeometry(width: 5120, height: 2880)
+        manager.reportCodedGeometryIfDifferent()
+        XCTAssertEqual(reported.sizes.count, 2)
+    }
+
+    func testGeometryReplayCanRestartStreamWithoutInheritingCachedDimensions() throws {
+        let manager = VideoStreamManager()
+        manager.startStream(
+            streamID: 1, width: 2384, height: 1456,
+            usesDecodingOrderNumbers: false) { _, _ in }
+        defer { manager.stopStream() }
+        let original = manager.decodeProgress.streamGeneration
+        manager.acceptCodedDimensions(width: 2384, height: 1456)
+        manager.updateFrameGeometry(width: 5120, height: 2880)
+
+        let reported = LockedValue<VideoFrameGeometry>()
+        let restarted = DispatchSemaphore(value: 0)
+        manager.onFrameGeometryChange = { [weak manager] geometry in
+            guard let manager else { return }
+            // The owner can wait for a restart while handling a notification.
+            DispatchQueue.global().async {
+                manager.startStream(
+                    streamID: 2, width: 1920, height: 1080,
+                    usesDecodingOrderNumbers: false) { _, _ in }
+                restarted.signal()
+            }
+            XCTAssertEqual(restarted.wait(timeout: .now() + 5), .success)
+            reported.set(geometry)
+        }
+        manager.reportCodedGeometryIfDifferent()
+        XCTAssertEqual(try XCTUnwrap(reported.value).streamGeneration, original)
+        XCTAssertNotEqual(manager.decodeProgress.streamGeneration, original)
+
+        reported.set(nil)
+        manager.reportCodedGeometryIfDifferent()
+        XCTAssertNil(reported.value)
+        XCTAssertEqual(manager.frameGeometrySnapshot.width, 1920)
+        XCTAssertEqual(manager.frameGeometrySnapshot.codedBandHeight, 0)
+
+        manager.acceptCodedDimensions(width: 1920, height: 1080)
+        manager.prepareForStreamReconfiguration(mediaGeneration: 2, numberOfTiles: 1)
+        manager.updateFrameGeometry(width: 2560, height: 1440)
+        manager.reportCodedGeometryIfDifferent()
+        XCTAssertNil(reported.value)
+        XCTAssertEqual(manager.frameGeometrySnapshot.width, 2560)
+        XCTAssertEqual(manager.frameGeometrySnapshot.codedBandHeight, 0)
+    }
+
     func testFeedMethodsKeepTheirOneArgumentForms() {
         let manager = VideoStreamManager()
         let feedOne: (Data) -> VideoStreamFeedResult = manager.feedRTPData
@@ -1530,5 +1610,14 @@ final class HighPerformanceOptimizationTests: XCTestCase {
         XCTAssertEqual(batch[0].data, Data([1]), "Earlier batch waiter must receive datagram #1 before later single waiter")
         let nextExpected: UInt8 = batch.count == 1 ? 2 : 3
         XCTAssertEqual(single.data, Data([nextExpected]))
+    }
+}
+
+private final class LockedGeometries: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: [CGSize] = []
+    var sizes: [CGSize] { lock.withLock { stored } }
+    func append(_ geometry: VideoFrameGeometry) {
+        lock.withLock { stored.append(CGSize(width: geometry.width, height: geometry.height)) }
     }
 }

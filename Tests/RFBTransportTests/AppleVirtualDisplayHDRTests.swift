@@ -48,6 +48,21 @@ final class AppleVirtualDisplayHDRTests: XCTestCase {
         return mac
     }
 
+    /// The session can ask for the size before it sets its sink. Lost, the
+    /// picture kept the shape of the whole desktop until the next resize.
+    func testARequestedSizeReachesASinkThatComesLater() async throws {
+        let mac = try await connectedMac()
+        let sizes = AsyncStream<String>.makeStream()
+        await mac.session.setAppleRemoteDisplaySizeSink { sizes.continuation.yield("first \($0)x\($1)") }
+        // Reported once: a replaced sink gets nothing more.
+        await mac.session.setAppleRemoteDisplaySizeSink { sizes.continuation.yield("second \($0)x\($1)") }
+        sizes.continuation.finish()
+        var reported: [String] = []
+        for await size in sizes.stream { reported.append(size) }
+        XCTAssertEqual(reported, ["first 3632x2272"])
+        await mac.session.disconnect()
+    }
+
     func testTurningHDROnAndOffSendsTheDisplayAgainWithOnlyTheFlagChanged() async throws {
         let mac = try await connectedMac()
 
@@ -128,6 +143,9 @@ final class AppleVirtualDisplayHDRTests: XCTestCase {
         }
         let held = await mac.connection.heldSendCount
         XCTAssertGreaterThan(held, 0, "The On request is not being written")
+        XCTAssertEqual(session.latestVirtualDisplayRequest?.generation, 1)
+        XCTAssertEqual(session.activeVirtualDisplayRequest?.generation, 2)
+        XCTAssertEqual(session.activeVirtualDisplayRequest?.mediaGeneration, 3)
 
         try await session.setVirtualDisplayHDR(false)
         await mac.connection.releaseSends()
@@ -144,6 +162,7 @@ final class AppleVirtualDisplayHDRTests: XCTestCase {
     /// A request the Mac never got must not count as made.
     func testAFailedRequestCanBeMadeAgain() async throws {
         let mac = try await connectedMac()
+        let initial = try XCTUnwrap(mac.session.latestVirtualDisplayRequest)
         await mac.connection.failNextSend()
         do {
             try await mac.session.setVirtualDisplayHDR(true)
@@ -151,9 +170,12 @@ final class AppleVirtualDisplayHDRTests: XCTestCase {
         } catch {}
         var requested = await mac.session.isVirtualDisplayHDRRequested
         XCTAssertFalse(requested)
+        XCTAssertEqual(mac.session.latestVirtualDisplayRequest?.generation, initial.generation)
+        XCTAssertEqual(mac.session.activeVirtualDisplayRequest?.generation, initial.generation)
 
         let sent = try await mac.session.setVirtualDisplayHDR(true)
         XCTAssertTrue(sent)
+        XCTAssertEqual(mac.session.latestVirtualDisplayRequest?.generation, initial.generation + 2)
         requested = await mac.session.isVirtualDisplayHDRRequested
         XCTAssertTrue(requested)
         let requests = await mac.displayRequests(count: 2)
