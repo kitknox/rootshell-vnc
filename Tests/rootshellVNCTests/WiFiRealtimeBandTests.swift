@@ -21,6 +21,45 @@ import RFBProtocol
 final class WiFiRealtimeBandTests: XCTestCase {
 
     @MainActor
+    func testMatchClientSwitchesBetweenOneAndFourTiles() async throws {
+        let env = ProcessInfo.processInfo.environment
+        guard env["VNC_TEST_FIXED_DISPLAY"] == "1",
+              let host = env["VNC_TEST_HOST"], !host.isEmpty,
+              let password = env["VNC_TEST_PASSWORD"], !password.isEmpty else {
+            throw XCTSkip("Set VNC_TEST_FIXED_DISPLAY=1 and live VNC credentials")
+        }
+        let small = CGSize(width: 1192, height: 728)
+        let large = CGSize(width: 5120, height: 2880)
+        var configuration = VNCConfiguration(
+            videoQualityMode: .adaptive,
+            displaySizingMode: .matchClient,
+            enableRemoteAudio: false,
+            reconnectionPolicy: VNCReconnectionPolicy(isEnabled: false, maximumAttempts: 0))
+        configuration.fixedVirtualDisplayPointSize = small
+        let session = VNCSession(configuration: configuration)
+        try await session.connect(credentials: VNCCredentials(
+            host: host, port: UInt16(env["VNC_TEST_PORT"] ?? "5900") ?? 5900,
+            password: password, username: env["VNC_TEST_USERNAME"]))
+        defer { session.disconnect() }
+
+        for (index, points) in [small, large, small].enumerated() {
+            let size = try XCTUnwrap(RemoteDisplaySize.fixed(pointSize: points))
+            let renderer = session.videoBandRenderer
+            let commits = renderer.frameCommitCount
+            let generation = renderer.streamGenerationCount
+            if index > 0 { session.configuration.fixedVirtualDisplayPointSize = points }
+            let tiles = points == large ? 4 : 1
+            try await waitForRenderedBands(
+                session, expectedSize: size, expectedBandCount: tiles,
+                afterCommit: index == 0 ? 0 : commits,
+                afterGeneration: index == 0 ? nil : generation, timeoutSeconds: 20)
+            XCTAssertEqual(renderer.screenWidth, CGFloat(size.pixelWidth))
+            XCTAssertEqual(renderer.screenHeight, CGFloat(size.pixelHeight))
+            XCTAssertEqual(session.videoStreamManager?.frameGeometrySnapshot.expectedBandCount, tiles)
+        }
+    }
+
+    @MainActor
     func testMatchClientRetinaSurvivesArbitraryLiveResizes() async throws {
         let env = ProcessInfo.processInfo.environment
         guard let host = env["VNC_TEST_HOST"], !host.isEmpty,

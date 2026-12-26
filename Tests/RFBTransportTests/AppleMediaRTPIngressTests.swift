@@ -3,6 +3,25 @@ import XCTest
 @testable import RFBTransport
 
 final class AppleMediaRTPIngressTests: XCTestCase {
+    func testGenerationBoundaryRetiresBacklogAndOverflowButPreservesSinkScope() {
+        let received = LockedPackets()
+        var handoff = AppleMediaPacketHandoff(maximumPackets: 1, maximumBytes: 1)
+        XCTAssertEqual(handoff.deliver(Data([1])), .buffered)
+        XCTAssertEqual(handoff.deliver(Data([2])), .overflow)
+        handoff.discardBufferedPackets()
+        XCTAssertEqual(handoff.deliver(Data([3])), .buffered)
+        let drain = handoff.installBatchSink(
+            { packets in packets.forEach { received.append($0.data) } },
+            retiresOnStreamOffer: true)
+        XCTAssertEqual(drain, .init(
+            packetCount: 1, byteCount: 1, overflowed: false, droppedPacketCount: 0))
+
+        handoff.discardBufferedPackets()
+        XCTAssertEqual(handoff.deliver(Data([4])), .delivered)
+        XCTAssertTrue(handoff.retireOfferScopedSink())
+        XCTAssertEqual(received.values, [Data([3]), Data([4])])
+    }
+
     func testHandoffDrainsStartupPacketsInFIFOOrder() {
         let received = LockedPackets()
         var handoff = AppleMediaPacketHandoff(maximumPackets: 8, maximumBytes: 128)

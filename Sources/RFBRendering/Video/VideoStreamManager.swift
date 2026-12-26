@@ -190,10 +190,13 @@ public final class VideoStreamManager: @unchecked Sendable {
     /// AVC negotiation generation inside the still-live RFB stream. Unlike
     /// `streamGeneration`, this advances for display-size renegotiations.
     private var mediaGeneration: UInt64 = 0
+    /// A display command can change the canvas while packets from the old
+    /// capture are still arriving. Only its replacement may resize it again.
+    private var minimumGeometryMediaGeneration: UInt64 = 0
     private var fullFrameWidth = 0
     private var fullFrameHeight = 0
     private var codedBandHeight = 0
-    /// 0 until the stream says it.
+    /// Reset with codedBandHeight at every stream or media generation boundary.
     private var codedWidth = 0
     private var expectedBandCount = 0
     private var presentationTimeline = HEVCPresentationTimeline()
@@ -424,17 +427,42 @@ public final class VideoStreamManager: @unchecked Sendable {
         updateExpectedBandCountLocked()
     }
 
-    /// Report the size in the video stream again when the frame geometry is
-    /// another. A one-tile stream says its size only with its parameter sets,
-    /// so a desktop size handled after them would stay until the next ones.
-    /// Before the stream said its size there is nothing to do.
+    /// Install the target and retire the current format's authority together.
+    /// A delayed request notification must not retire the replacement format.
+    package func expectVirtualDisplay(
+        width: Int, height: Int, mediaGeneration target: UInt64, confirmed: Bool = false
+    ) {
+        lock.withLock {
+            // The server's answer may correct a provisional size, but a
+            // late send callback must never reverse that correction.
+            guard _isActive, mediaGeneration < target,
+                  minimumGeometryMediaGeneration < target
+                    || (confirmed && minimumGeometryMediaGeneration == target) else { return }
+            minimumGeometryMediaGeneration = target
+            fullFrameWidth = width
+            fullFrameHeight = height
+            updateExpectedBandCountLocked()
+        }
+    }
+
+    /// Restore a one-tile format after a late desktop announcement. Capture
+    /// the callback and both generations in the same critical section as the
+    /// cached dimensions so a restart cannot inherit the old stream's size.
     public func reportCodedGeometryIfDifferent() {
-        lock.lock()
-        let width = codedWidth, height = codedBandHeight
-        let differs = _isActive && !usesDecodingOrderNumbers && width > 0 && height > 0
-            && (width != fullFrameWidth || height != fullFrameHeight)
-        lock.unlock()
-        if differs { acceptCodedDimensions(width: width, height: height) }
+        let applied: GeometryChange? = lock.withLock {
+            guard _isActive, !usesDecodingOrderNumbers else { return nil }
+            return applyCodedGeometryLocked()
+        }
+        applied?.notifyOwner?()
+    }
+
+    /// A session must validate its display request on the main actor before
+    /// changing geometry. Reading the format here leaves the decoder untouched.
+    package var codedFrameGeometry: VideoFrameGeometry? {
+        lock.withLock {
+            guard _isActive else { return nil }
+            return codedFrameGeometryLocked()
+        }
     }
 
     /// Reset only compressed-media state for a fresh negotiated AVC
@@ -1142,6 +1170,7 @@ public final class VideoStreamManager: @unchecked Sendable {
         fullFrameWidth = 0
         fullFrameHeight = 0
         mediaGeneration = 0
+        minimumGeometryMediaGeneration = 0
         codedBandHeight = 0
         codedWidth = 0
         expectedBandCount = 0
@@ -1475,42 +1504,48 @@ public final class VideoStreamManager: @unchecked Sendable {
         return applied.update
     }
 
+    private typealias GeometryChange = (update: VideoFrameGeometry, notifyOwner: (() -> Void)?)
+
     /// Returns the geometry update, if the dimensions changed it, with the
     /// `onFrameGeometryChange` notification for the caller to run once it
     /// holds no lock.
     private func applyCodedDimensions(
         width: Int,
         height: Int
-    ) -> (update: VideoFrameGeometry, notifyOwner: (() -> Void)?)? {
+    ) -> GeometryChange? {
         guard width > 0, height > 0 else { return nil }
-
-        let update: VideoFrameGeometry?
-        let callback: (@Sendable (VideoFrameGeometry) -> Void)?
-        lock.lock()
-        codedBandHeight = height
-        codedWidth = width
-        if !usesDecodingOrderNumbers
-            && (width != fullFrameWidth || height != fullFrameHeight) {
-            fullFrameWidth = width
-            fullFrameHeight = height
-            update = VideoFrameGeometry(
-                width: width,
-                height: height,
-                mediaGeneration: mediaGeneration,
-                streamGeneration: streamGeneration)
-            callback = onFrameGeometryChange
-        } else {
-            update = nil
-            callback = nil
+        let applied = lock.withLock {
+            codedBandHeight = height
+            codedWidth = width
+            return applyCodedGeometryLocked()
         }
-        updateExpectedBandCountLocked()
-        lock.unlock()
-
-        guard let update else { return nil }
+        guard let applied else { return nil }
+        let update = applied.update
         log.info(
             "HEVC media geometry \(update.width)x\(update.height) "
                 + "generation=\(update.mediaGeneration)")
-        guard let callback else { return (update, nil) }
+        return applied
+    }
+
+    private func codedFrameGeometryLocked() -> VideoFrameGeometry? {
+        guard !usesDecodingOrderNumbers, codedWidth > 0, codedBandHeight > 0 else { return nil }
+        return VideoFrameGeometry(
+            width: codedWidth,
+            height: codedBandHeight,
+            mediaGeneration: mediaGeneration,
+            streamGeneration: streamGeneration)
+    }
+
+    /// Parameter sets also update band assembly for tiled streams. Only a
+    /// single tile describes the full canvas. Deliver notifications off-lock.
+    private func applyCodedGeometryLocked() -> GeometryChange? {
+        defer { updateExpectedBandCountLocked() }
+        guard mediaGeneration >= minimumGeometryMediaGeneration,
+              let update = codedFrameGeometryLocked(),
+              update.width != fullFrameWidth || update.height != fullFrameHeight else { return nil }
+        fullFrameWidth = update.width
+        fullFrameHeight = update.height
+        guard let callback = onFrameGeometryChange else { return (update, nil) }
         return (update, { callback(update) })
     }
 
