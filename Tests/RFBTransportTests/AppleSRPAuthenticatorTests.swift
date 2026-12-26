@@ -2,6 +2,7 @@ import XCTest
 import BigInt
 import CryptoKit
 import RFBProtocol
+import Security
 @testable import RFBTransport
 
 /// Security type 36 against an in-test SRP server. The server is first pinned
@@ -198,5 +199,137 @@ private final class ScriptedType36Server: @unchecked Sendable {
                 return nil
             }
         }
+    }
+}
+
+/// The SRP mode of security type 33, with the RSA key exchange in front. The
+/// layout of the request is the one that Apple's client sends.
+final class MacAuthenticatorSRPTests: XCTestCase {
+
+    func testRequiredSRPAuthenticatesAndSendsNoPlainLogin() async throws {
+        let mac = try ScriptedType33SRPMac(password: "secret")
+        let result = try await login(to: mac, password: "secret")
+        let key = try XCTUnwrap(mac.sessionKey)
+        XCTAssertEqual(result.appleSessionKey, Data(SHA256.hash(data: key).prefix(16)))
+        XCTAssertEqual(mac.account, "kit")
+        XCTAssertTrue(mac.options?.contains("replay_detection") == true)
+        XCTAssertEqual(mac.modes, [2, 2])
+    }
+
+    func testWrongPasswordAndForgedServerProofFail() async throws {
+        await assertFails(
+            try ScriptedType33SRPMac(password: "other"), .authenticationFailed(MacAuthenticator.refusedSRPLogin))
+        await assertFails(
+            try ScriptedType33SRPMac(password: "secret", corruptM2: true),
+            .authenticationFailed("Mac Auth SRP: server proof did not match"))
+    }
+
+    /// Its ciphertext did not fit into the request, which ended the process.
+    func testOversizedRSAKeyFails() async throws {
+        // RSAPublicKey in DER: an odd modulus of 8192 bits and 65537.
+        let modulus = Data([0x02, 0x82, 0x04, 0x01, 0x00]) + Data(repeating: 0xFF, count: 1024)
+        let key = Data([0x30, 0x82, 0x04, 0x0A]) + modulus + Data([0x02, 0x03, 0x01, 0x00, 0x01])
+        await assertFails(
+            try ScriptedType33SRPMac(password: "secret", offeredKey: key),
+            .authenticationFailed("Mac Auth: the server's RSA key is too large"))
+    }
+
+    func testHugeAnswerIsNotRead() async throws {
+        await assertFails(
+            try ScriptedType33SRPMac(password: "secret", challenge: Data([0xFF, 0xFF, 0xFF, 0xFF])),
+            .authenticationFailed("Mac Auth SRP: invalid message length 4294967295"))
+    }
+
+    private func login(to mac: ScriptedType33SRPMac, password: String) async throws -> AuthenticationResult {
+        let connection = ScriptedRFBConnection()
+        await connection.setOnSend { mac.respond(to: $0) }
+        var authenticator = MacAuthenticator(username: "kit", password: password)
+        authenticator.requiresSRP = true
+        return try await authenticator.authenticate(connection: connection)
+    }
+
+    private func assertFails(
+        _ mac: @autoclosure () throws -> ScriptedType33SRPMac, _ expected: VNCProtocolError,
+        line: UInt = #line
+    ) async {
+        do {
+            _ = try await login(to: mac(), password: "secret")
+            XCTFail("Expected the login to fail", line: line)
+        } catch {
+            XCTAssertEqual(error as? VNCProtocolError, expected, line: line)
+        }
+    }
+}
+
+private final class ScriptedType33SRPMac: @unchecked Sendable {
+    private let lock = NSLock()
+    private let server: TestSRPServer
+    private let privateKey: SecKey
+    private let publicKey: Data
+    private let corruptM2: Bool
+    private let challenge: Data?
+    private var _modes: [UInt8] = []
+    private var _account: String?
+    private var _options: String?
+    private var _sessionKey: Data?
+
+    init(password: String, offeredKey: Data? = nil, corruptM2: Bool = false, challenge: Data? = nil) throws {
+        server = try TestSRPServer(password: password, iterations: 1000)
+        privateKey = try XCTUnwrap(SecKeyCreateRandomKey(
+            [kSecAttrKeyType: kSecAttrKeyTypeRSA, kSecAttrKeySizeInBits: 2048] as CFDictionary, nil))
+        publicKey = try offeredKey ?? XCTUnwrap(
+            SecKeyCopyPublicKey(privateKey).flatMap { SecKeyCopyExternalRepresentation($0, nil) }) as Data
+        self.corruptM2 = corruptM2
+        self.challenge = challenge
+    }
+
+    var modes: [UInt8] { lock.withLock { _modes } }
+    var account: String? { lock.withLock { _account } }
+    var options: String? { lock.withLock { _options } }
+    var sessionKey: Data? { lock.withLock { _sessionKey } }
+
+    func respond(to sent: Data) -> Data? {
+        lock.withLock {
+            let sent = Data(sent)
+            if sent.first == 0x21 {
+                let body = Data([0, 1]) + SRPWireFields.uint32(UInt32(publicKey.count)) + publicKey + Data([0])
+                return SRPWireFields.uint32(UInt32(body.count)) + body
+            }
+            // u32 length, version, "RSA1", mode, u16 length, content.
+            _modes.append(sent[11])
+            let content = sent.subdata(in: 14..<14 + Int(sent[12]) << 8 + Int(sent[13]))
+            if _modes.count == 1 {
+                guard let plain = SecKeyCreateDecryptedData(
+                    privateKey, .rsaEncryptionPKCS1, content as CFData, nil) as Data? else {
+                    XCTFail("The request is not encrypted to the server's key")
+                    return nil
+                }
+                var fields = SRPWireFields(unwrapping: Data(count: 4) + plain)
+                XCTAssertEqual(fields.string(), "")
+                _account = fields.string()
+                XCTAssertEqual(fields.string(), "")
+                XCTAssertEqual(fields.opaque().count, 0)
+                return challenge ?? Self.reply(step: 1, server.challengeMessage)
+            }
+            var fields = SRPWireFields(unwrapping: Data(count: 4) + content)
+            let a = fields.mpi()
+            let m1 = fields.opaque()
+            _options = fields.string()
+            XCTAssertEqual(fields.opaque().count, 16)
+            guard let verified = server.verify(a: a, m1: m1) else {
+                return Data([0, 0, 0, 6, 0, 0, 0, 2, 0, 0])
+            }
+            _sessionKey = verified.key
+            var m2 = verified.m2
+            if corruptM2 { m2[m2.startIndex] ^= 0xFF }
+            return Self.reply(step: 0, TestSRPServer.confirmationMessage(m2: m2))
+        }
+    }
+
+    /// The type 36 message without its outer length, behind a step and a u16 length.
+    private static func reply(step: UInt32, _ message: Data) -> Data {
+        let buffer = Data(message.dropFirst(4))
+        let body = SRPWireFields.uint32(step) + SRPWireFields.uint16(buffer.count) + buffer
+        return SRPWireFields.uint32(UInt32(body.count)) + body
     }
 }

@@ -384,6 +384,11 @@ public struct VNCConfiguration: Sendable {
     /// Valid range is 1...120; values outside this range are clamped.
     public var targetFrameRate: Int
 
+    /// Whether security type 33 logs in with SRP only, as Apple's own client
+    /// does. Off by default. There is no way back to the plain mode when SRP
+    /// fails. Read when a connection is made.
+    public var requiresSRPForMacAuthentication = false
+
     /// Whether to enable protocol tracing for debugging.
     ///
     /// When `true`, protocol message metadata is recorded with timestamps.

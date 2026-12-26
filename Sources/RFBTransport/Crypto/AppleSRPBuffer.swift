@@ -20,17 +20,15 @@ struct AppleSRPServerConfirmation: Sendable, Equatable {
 }
 
 enum AppleSRPBuffer {
-    static func clientInitialRequest(
-        username: String,
-        options: String,
-        digest: String = "sha512",
-        group: String = "rfc5054_4096"
-    ) throws -> Data {
+    /// Type 33 SRP request: `s("") s(username) s("") o("")`, as Apple's client
+    /// sends it. The Mac reads the account from the second field; type 36 sends
+    /// it in the first. The nonce would only serve to resume a session.
+    static func securityType33Request(username: String) throws -> Data {
         var fields = Data()
-        try appendUTF8(digest, to: &fields)
-        try appendUTF8(group, to: &fields)
+        try appendUTF8("", to: &fields)
         try appendUTF8(username, to: &fields)
-        try appendOpaque(Data(options.utf8), to: &fields)
+        try appendUTF8("", to: &fields)
+        try appendOpaque(Data(), to: &fields)
         return wrapped(fields)
     }
 
