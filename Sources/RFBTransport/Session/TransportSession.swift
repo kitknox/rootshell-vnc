@@ -542,6 +542,22 @@ public actor TransportSession {
     private var pendingAppleClassicAutoUpdateActivation = false
     private var appleAutoUpdateActive = false
     private var appleAutoUpdateRefreshTask: Task<Void, Never>?
+    /// The shortest time between two updates that the server is asked for in
+    /// the type-9 subscription of Standard mode; 0 is as fast as it can.
+    private let autoUpdateIntervalMilliseconds: Int32
+    /// While true, the type-9 subscription tells the server to send nothing.
+    private var framebufferUpdatesPaused = false
+    private var subscriptionIntervalMilliseconds: Int32 {
+        framebufferUpdatesPaused ? -1 : autoUpdateIntervalMilliseconds
+    }
+    /// What has not come yet of a picture asked for with
+    /// `requestFullFramebuffer()`; nil when none is awaited.
+    private var fullRefreshUncovered: [AppleDCTCoverageRegion]?
+    /// What has come of it only as the coarse base of Apple's adaptive codec.
+    /// The Mac sends the refinement that makes it sharp in a record of its own.
+    private var fullRefreshUnrefined: [AppleDCTCoverageRegion] = []
+    /// The updates that still have to be decoded once all of it has come.
+    private var fullRefreshUpdatesToFinish: Int?
     /// Auto-update delivery applies bounded pipeline backpressure: allowing a
     /// small in-flight window overlaps socket reads/framing of band N+1 with
     /// DCT decoding of band N while still giving macOS's quality controller an
@@ -1053,6 +1069,7 @@ public actor TransportSession {
         preferredEncodings: [Encoding]? = nil,
         preferFullQualityVideo: Bool = false,
         targetFrameRate: Int = 60,
+        autoUpdateIntervalMilliseconds: Int32 = 0,
         displayCount: Int = 1,
         requestsVirtualDisplays: Bool = false,
         streamResolution: AppleStreamResolution = .original,
@@ -1129,6 +1146,7 @@ public actor TransportSession {
         self.certificateValidationHandler = certificateValidationHandler
         self.requestedDisplayCount = min(2, max(1, displayCount))
         self.requestedFrameRate = max(1, min(120, targetFrameRate))
+        self.autoUpdateIntervalMilliseconds = max(0, autoUpdateIntervalMilliseconds)
         self.requestsVirtualDisplays = requestsVirtualDisplays
         self.requestedStreamResolution = streamResolution
         self.requestedAppleMediaStream = configuredEncodings.contains(.appleH264)
@@ -1873,6 +1891,70 @@ public actor TransportSession {
         try await sendOneShotFramebufferUpdateRequest(incremental: incremental)
     }
 
+    /// Whether the server can be told to send nothing: only the type-9
+    /// subscription of Apple's Standard mode has a word for it.
+    public var canPauseFramebufferUpdates: Bool { appleAutoUpdateActive }
+
+    /// Ask an Apple server to stop sending framebuffer updates, or to go on,
+    /// without touching the connection. What changed meanwhile is not promised
+    /// to come afterwards, so follow a resume with `requestFullFramebuffer()`.
+    /// Returns false, and changes nothing, without a type-9 subscription.
+    @discardableResult
+    public func setFramebufferUpdatesPaused(_ paused: Bool) async throws -> Bool {
+        guard appleAutoUpdateActive else { return false }
+        guard framebufferUpdatesPaused != paused else { return true }
+        framebufferUpdatesPaused = paused
+        try await sendAppleAutoFrameUpdate()
+        return true
+    }
+
+    /// Ask for the whole picture once. `isFullFramebufferPending` is true until
+    /// updates that came after this call have covered all of it, sharp and not
+    /// only coarse, and the consumer has finished them.
+    public func requestFullFramebuffer() async throws {
+        restartFullRefresh()
+        try await sendOneShotFramebufferUpdateRequest(incremental: false)
+    }
+
+    public var isFullFramebufferPending: Bool {
+        fullRefreshUncovered != nil || fullRefreshUpdatesToFinish != nil
+    }
+
+    /// Whether every part has come at least coarse.
+    public var hasFullFramebufferBase: Bool { fullRefreshUncovered?.isEmpty ?? true }
+
+    private func restartFullRefresh() {
+        fullRefreshUncovered = [AppleDCTCoverageRegion(
+            minX: 0, minY: 0, maxX: Int(fbWidth), maxY: Int(fbHeight))]
+        fullRefreshUnrefined = []
+        fullRefreshUpdatesToFinish = nil
+    }
+
+    /// Call when `rectsWithData` is counted in `unacknowledgedUpdates`.
+    private func recordFullRefreshCoverage(from rectsWithData: [(FramebufferRect, Data)]) {
+        guard var uncovered = fullRefreshUncovered else { return }
+        for (rect, payload) in rectsWithData where rect.encoding.isFramebufferContent {
+            let covered = AppleDCTCoverageRegion(
+                minX: Int(rect.x), minY: Int(rect.y),
+                maxX: Int(rect.x) + Int(rect.width), maxY: Int(rect.y) + Int(rect.height))
+            var isBase = false
+            if rect.encoding == .appleMultiVariantScreenshare {
+                // 0 is the base, 1 its refinement; the rest carries no pixels.
+                guard payload.count >= 5, payload[payload.startIndex + 4] <= 1 else { continue }
+                isBase = payload[payload.startIndex + 4] == 0
+            }
+            fullRefreshUnrefined = fullRefreshUnrefined.flatMap { $0.subtracting(covered) }
+            if isBase { fullRefreshUnrefined.append(covered) }
+            uncovered = uncovered.flatMap { $0.subtracting(covered) }
+        }
+        if uncovered.isEmpty, fullRefreshUnrefined.isEmpty {
+            fullRefreshUncovered = nil
+            fullRefreshUpdatesToFinish = unacknowledgedUpdates
+        } else {
+            fullRefreshUncovered = uncovered
+        }
+    }
+
     private func sendOneShotFramebufferUpdateRequest(
         incremental: Bool
     ) async throws {
@@ -1905,6 +1987,9 @@ public actor TransportSession {
 
     private func completeFramebufferUpdate(fromDirectSink: Bool) async throws {
         unacknowledgedUpdates = max(0, unacknowledgedUpdates - 1)
+        if let left = fullRefreshUpdatesToFinish {
+            fullRefreshUpdatesToFinish = left > 1 ? left - 1 : nil
+        }
         if !fromDirectSink {
             pendingAsyncStreamFramebufferUpdates = max(0, pendingAsyncStreamFramebufferUpdates - 1)
         }
@@ -3603,6 +3688,7 @@ public actor TransportSession {
         unacknowledgedUpdates += 1
         unacknowledgedUpdateBytesQueue.append(updatePayloadBytes)
         unacknowledgedUpdateBytes += updatePayloadBytes
+        recordFullRefreshCoverage(from: rectsWithData)
 
         let deliveredDirectly: Bool
         if !emittedLayoutEvent,
@@ -3645,6 +3731,10 @@ public actor TransportSession {
         let rects = rectsWithData.map(\.0)
         let actions = stateMachine.handle(event: .receivedFramebufferUpdate(rects))
         for action in actions {
+            // The type-9 subscription brings the next update by itself. A
+            // request beside it is answered at once, whatever interval the
+            // subscription has, and also while it is paused.
+            if case .sendFramebufferUpdateRequest = action, appleAutoUpdateActive { continue }
             if case .sendFramebufferUpdateRequest = action,
                unacknowledgedUpdates >= maxUnacknowledgedUpdates {
                 deferredUpdateRequest = true
@@ -4869,7 +4959,8 @@ public actor TransportSession {
         }
         var payload = Data()
         if appleAutoUpdateActive {
-            payload.append(appleAutoFrameUpdateMessage(intervalMilliseconds: 0))
+            payload.append(appleAutoFrameUpdateMessage(
+                intervalMilliseconds: subscriptionIntervalMilliseconds))
         }
         payload.append(ClientMessage.framebufferUpdateRequest(
             incremental: false,
@@ -5078,7 +5169,7 @@ public actor TransportSession {
               stateMachine.negotiatedVersion?.isApple == true else { return }
         try await sendClientPayload(
             appleAutoFrameUpdateMessage(
-                intervalMilliseconds: 0))
+                intervalMilliseconds: subscriptionIntervalMilliseconds))
         framebufferRequestSentNanos = DispatchTime.now().uptimeNanoseconds
     }
 
@@ -5101,7 +5192,7 @@ public actor TransportSession {
     }
 
     private func refreshAppleAutoUpdate() async throws {
-        guard appleAutoUpdateActive, !isDisconnecting else { return }
+        guard appleAutoUpdateActive, !framebufferUpdatesPaused, !isDisconnecting else { return }
         try await sendAppleAutoFrameUpdate()
     }
 
@@ -5159,6 +5250,7 @@ public actor TransportSession {
         fbWidth = width
         fbHeight = height
         log.info("Framebuffer resized \(oldWidth)x\(oldHeight) -> \(width)x\(height)")
+        if isFullFramebufferPending { restartFullRefresh() }
 
         if awaitingAppleDCTBootstrap {
             resetAppleDCTBootstrapCoverage()

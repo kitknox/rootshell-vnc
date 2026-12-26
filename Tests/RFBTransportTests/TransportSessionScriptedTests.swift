@@ -2778,6 +2778,92 @@ final class TransportSessionScriptedTests: XCTestCase {
         await session.disconnect()
     }
 
+    func testAppleStandardPacesPausesAndRefreshesAutoUpdates() async throws {
+        let connection = ScriptedRFBConnection()
+        let width: UInt16 = 2
+        let height: UInt16 = 1
+        func record(_ type: UInt8) -> Data {
+            Self.framebufferUpdate([(
+                Self.rectangleHeader(
+                    x: 0, y: 0, width: width, height: height,
+                    encoding: Encoding.appleMultiVariantScreenshare.rawValue),
+                Data([0, 0, 0, 1, type]))])
+        }
+        @Sendable func subscription(_ interval: Int32) -> Data {
+            ClientMessage.appleAutoFramebufferUpdate(
+                intervalMilliseconds: interval,
+                x: 0, y: 0, width: width, height: height).serialize()
+        }
+        func request(incremental: Bool) -> Data {
+            ClientMessage.framebufferUpdateRequest(
+                incremental: incremental,
+                x: 0, y: 0, width: width, height: height).serialize()
+        }
+        var script = ProtocolVersion.apple.wireBytes()
+        script.append(contentsOf: [1, SecurityType.none.rawValue])
+        script.append(contentsOf: [0, 0, 0, 0])
+        script.append(Self.serverInitMessage(
+            width: width, height: height, name: "apple-scripted"))
+        script.append(record(0))
+        await connection.enqueueServerBytes(script)
+
+        let session = TransportSession(
+            host: "scripted.test",
+            port: 5900,
+            password: "",
+            preferredEncodings: Self.appleDCTEncodings,
+            autoUpdateIntervalMilliseconds: 200,
+            displayCount: 1,
+            connection: connection)
+        // Credit comes back at once, as from a fast decoder.
+        await session.setFramebufferUpdateSink { [weak session] _ in
+            Task { try? await session?.finishDirectFramebufferUpdate() }
+            return true
+        }
+        let beforeSubscription = try await session.setFramebufferUpdatesPaused(true)
+        XCTAssertFalse(beforeSubscription)
+        try await session.connect()
+        let subscribed = await Self.waitUntil {
+            Self.occurrenceCount(of: subscription(200), in: await connection.sentBytes()) == 1
+        }
+        XCTAssertTrue(subscribed)
+
+        let paused = try await session.setFramebufferUpdatesPaused(true)
+        XCTAssertTrue(paused)
+        try await session.setFramebufferUpdatesPaused(true)
+        var sent = await connection.sentBytes()
+        XCTAssertEqual(Self.occurrenceCount(of: subscription(-1), in: sent), 1)
+
+        try await session.setFramebufferUpdatesPaused(false)
+        sent = await connection.sentBytes()
+        XCTAssertEqual(Self.occurrenceCount(of: subscription(200), in: sent), 2)
+        XCTAssertEqual(Self.occurrenceCount(of: subscription(0), in: sent), 0)
+
+        let requestsBefore = Self.occurrenceCount(of: request(incremental: false), in: sent)
+        let incrementalBefore = Self.occurrenceCount(of: request(incremental: true), in: sent)
+        try await session.requestFullFramebuffer()
+        await connection.enqueueServerBytes(record(0))
+        let baseCame = await Self.waitUntil { await session.hasFullFramebufferBase }
+        XCTAssertTrue(baseCame)
+        let pendingWithoutRefinement = await session.isFullFramebufferPending
+        XCTAssertTrue(pendingWithoutRefinement)
+        await connection.enqueueServerBytes(record(1))
+        let complete = await Self.waitUntil { await !session.isFullFramebufferPending }
+        XCTAssertTrue(complete)
+
+        for _ in 0..<5 {
+            await connection.enqueueServerBytes(record(0))
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        sent = await connection.sentBytes()
+        XCTAssertEqual(
+            Self.occurrenceCount(of: request(incremental: false), in: sent), requestsBefore + 1)
+        XCTAssertEqual(
+            Self.occurrenceCount(of: request(incremental: true), in: sent), incrementalBefore,
+            "A request beside the subscription ignores its interval and its pause")
+        await session.disconnect()
+    }
+
     func testAppleStandardAccumulatesPartialDCTBaseCoverageBeforeAutoUpdates() async throws {
         let connection = ScriptedRFBConnection()
         let width: UInt16 = 4

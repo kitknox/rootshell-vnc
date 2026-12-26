@@ -2577,6 +2577,44 @@ public final class VNCSession {
         diagnostics
     }
 
+    /// Ask the Mac to stop sending pictures in Standard mode, or to go on. The
+    /// connection stays and input still works. False if there is no connection
+    /// or the server has no way to do it. After a pause the picture is old
+    /// until ``refreshedImage(timeout:)``.
+    @discardableResult
+    public func setPictureUpdatesPaused(_ paused: Bool) async -> Bool {
+        guard let transport = transportSession, connectionState.isConnected else { return false }
+        return (try? await transport.setFramebufferUpdatesPaused(paused)) ?? false
+    }
+
+    /// Ask for the whole picture and wait until all of it has come, sharp, and is
+    /// decoded. Nil after `timeout`, or when the connection ends. Standard mode only.
+    /// During a pause macOS sends no refinement, so end the pause first.
+    public func refreshedImage(timeout: Duration) async -> CGImage? {
+        guard let transport = transportSession, connectionState.isConnected,
+              !isHighPerformanceMode,
+              (try? await transport.requestFullFramebuffer()) != nil else { return nil }
+        let clock = ContinuousClock()
+        let end = clock.now + timeout
+        var baseCame: ContinuousClock.Instant?
+        while await transport.isFullFramebufferPending {
+            // macOS 27.3.1 refines a still picture some 0.8 s after its base.
+            // One that never rests may not be whole at any moment: take it then.
+            if await transport.hasFullFramebufferBase {
+                baseCame = baseCame ?? clock.now
+                if let baseCame, clock.now - baseCame > .seconds(2) { break }
+            } else {
+                baseCame = nil
+            }
+            guard clock.now < end, transportSession === transport,
+                  (try? await Task.sleep(for: .milliseconds(5))) != nil else { return nil }
+        }
+        guard transportSession === transport, let renderer else { return nil }
+        // Straight from the decoder: what is presented can be one frame older.
+        let image = await standardPipeline.pictureInPictureSnapshot(renderer: renderer, after: nil)?.0
+        return image.map { Self.cropped($0, to: presentedFramebufferRegion) }
+    }
+
     /// Live traffic and decode statistics for the active connection, or nil
     /// when no transport is up. Poll while a diagnostics UI is visible; each
     /// call advances the snapshot's recent-rate window.
@@ -4492,6 +4530,7 @@ public final class VNCSession {
             preferredEncodings: configuration.effectiveEncodings,
             preferFullQualityVideo: configuration.videoQualityMode == .fullQuality,
             targetFrameRate: configuration.targetFrameRate,
+            autoUpdateIntervalMilliseconds: Int32(clamping: configuration.standardUpdateIntervalMilliseconds),
             displayCount: configuration.displayCount,
             requestsVirtualDisplays:
                 configuration.displaySizingMode == .matchClient,

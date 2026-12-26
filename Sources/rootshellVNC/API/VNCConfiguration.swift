@@ -384,6 +384,13 @@ public struct VNCConfiguration: Sendable {
     /// Valid range is 1...120; values outside this range are clamped.
     public var targetFrameRate: Int
 
+    /// The shortest time between two updates that a Mac is asked for in
+    /// Standard mode, in milliseconds. ``targetFrameRate`` paces only what is
+    /// presented here; this makes the Mac send less. The Mac takes it as a
+    /// hint: macOS 27.3.1 stays at some 8 updates a second or more. 0, the
+    /// default, is as fast as it can. Read when a connection is made.
+    public var standardUpdateIntervalMilliseconds = 0
+
     /// Whether to enable protocol tracing for debugging.
     ///
     /// When `true`, protocol message metadata is recorded with timestamps.
