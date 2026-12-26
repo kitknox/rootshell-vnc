@@ -114,7 +114,7 @@ public struct DHAuthenticator: Authenticator, Sendable {
 
         try await connection.send(payload)
         log.info("Sent DH auth response (\(payload.count) bytes)")
-        return AuthenticationResult(appleSessionKey: aesKey)
+        return AuthenticationResult(appleSessionKey: aesKey, sentKeyBlocks: encryptedCredentials)
     }
 
     // MARK: - Private

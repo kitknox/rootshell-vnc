@@ -2,6 +2,7 @@ import CommonCrypto
 import Foundation
 import os
 import RFBProtocol
+import rootshellVNC
 import XCTest
 @testable import RFBTransport
 
@@ -538,13 +539,13 @@ private struct EncryptedMac {
         return plaintext
     }
 
-    private static func rect(encoding: Int32, width: UInt16 = 0, height: UInt16 = 0, payload: Data) -> Data {
+    fileprivate static func rect(encoding: Int32, width: UInt16 = 0, height: UInt16 = 0, payload: Data) -> Data {
         // framebufferUpdate builds a one-rect update; drop its 4-byte header.
         StandardStreamEncryptionTests.framebufferUpdate(
             encoding: encoding, width: width, height: height, payload: payload).dropFirst(4)
     }
 
-    private static func update(_ rects: Data...) -> Data {
+    fileprivate static func update(_ rects: Data...) -> Data {
         var data = Data([0, 0, 0, UInt8(rects.count)])
         rects.forEach { data.append($0) }
         return data
@@ -570,6 +571,325 @@ private struct EncryptedMac {
             let at = start + 4 + index * 4
             return Int32(bitPattern: UInt32(bytes[at]) << 24 | UInt32(bytes[at + 1]) << 16
                 | UInt32(bytes[at + 2]) << 8 | UInt32(bytes[at + 3]))
+        }
+    }
+}
+
+/// Somebody between the viewer and a Mac, who knows the Mac's public key, sees
+/// all that the viewer sends and writes what it reads, but has no session key.
+final class StreamEncryptionAttackTests: XCTestCase {
+    private typealias Script = StandardStreamEncryptionTests
+
+    private static let pixelUpdate = EncryptedMac.update(
+        EncryptedMac.rect(encoding: 0, width: 2, height: 1, payload: EncryptedMac.pixels))
+    private static let replay = "the server sent an encryption key that somebody else can know"
+
+    // MARK: - Keys that are not the Mac's
+
+    /// A long user name fills the first block of the login, which is then known.
+    func testReplayedLoginBlockIsNoStreamKey() async throws {
+        for place in ["key", "iv"] {
+            let wire = await Wire(username: "a-long-user-name") { key, login in
+                let known = login.prefix(16)
+                let other = Script.ecbEncrypt(EncryptedMac.streamKey, key: key)
+                return Self.wrappedKeyUpdate(place == "key" ? known + other : other + known)
+            }
+            await wire.assertConnectRefused(Self.replay)
+            let encryption = await wire.session.handshakeInfo.contentEncryption
+            XCTAssertEqual(encryption, VNCContentEncryption.none)
+        }
+    }
+
+    func testEqualKeyAndIVAreNoStreamKey() async throws {
+        let wire = await Wire { _, _ in Self.wrappedKeyUpdate(Data(repeating: 0x5a, count: 32)) }
+        await wire.assertConnectRefused(Self.replay)
+    }
+
+    /// The media path unwraps the same payload. High Performance sends 0x10
+    /// input under the session key until its offer comes.
+    func testReplayedInputBlockIsNoMediaStreamKey() async throws {
+        for place in ["pointer", "key", "login", "equal"] {
+            let wire = await Wire(
+                commands: [AppleEncryptedInput.messageType], username: "a-long-user-name",
+                encodings: [.appleH264, .mediaStreamOffer, .raw])
+            try await wire.connect()
+            let before = await wire.connection.sentBytes().count
+            if place == "pointer" {
+                try await wire.session.sendPointerEvent(buttonMask: 0, x: 10, y: 20)
+            } else {
+                try await wire.session.sendKeyEvent(downFlag: true, key: 0x61)
+            }
+            let input = Data(await wire.connection.sentBytes().dropFirst(before))
+            XCTAssertEqual(input.prefix(2), Data([AppleEncryptedInput.messageType, 0]))
+            XCTAssertEqual(input.count, 18)
+            let block = place == "login"
+                ? Data(try XCTUnwrap(wire.login.withLock { $0 }).prefix(16)) : Data(input.dropFirst(2))
+            let other = place == "equal" ? block : Data(repeating: 0x5a, count: 16)
+            await wire.connection.enqueueServerBytes(Self.wrappedKeyUpdate(block + other))
+            try await wire.waitFor("refused: " + Self.replay)
+            try await wire.waitFor("disconnected")
+            let encryption = await wire.session.handshakeInfo.contentEncryption
+            XCTAssertEqual(encryption, VNCContentEncryption.none)
+        }
+    }
+
+    func testFirstKeyAfterTheNegotiationIsRefused() async throws {
+        // The session goes on in plaintext when no key comes.
+        let wire = await Wire { _, _ in Self.pixelUpdate }
+        try await wire.connect()
+        let key = try XCTUnwrap(wire.sessionKey)
+        await wire.connection.enqueueServerBytes(EncryptedMac.update(EncryptedMac.rect(
+            encoding: 1103, payload: Script.keyUpdate(
+                key: EncryptedMac.streamKey, iv: EncryptedMac.streamIV, sessionKey: key))))
+        try await wire.waitFor("refused: the server sent an encryption key that was not asked for")
+        let sent = await wire.connection.sentBytes()
+        XCTAssertNil(sent.range(of: Script.decryptReceived))
+    }
+
+    /// The Mac renews the key when a virtual display is released.
+    func testLaterKeyInsideTheEncryptedStreamIsTaken() async throws {
+        let newKey = Data(repeating: 7, count: 16)
+        let newIV = Data(repeating: 9, count: 16)
+        let wire = await Wire { key, _ in
+            let first = EncryptedMac.update(EncryptedMac.rect(encoding: 1103, payload: Script.keyUpdate(
+                key: EncryptedMac.streamKey, iv: EncryptedMac.streamIV, sessionKey: key)))
+            let second = EncryptedMac.update(EncryptedMac.rect(encoding: 1103, payload: Script.keyUpdate(
+                key: newKey, iv: newIV, sessionKey: key)))
+            return first + Self.records(second, key: EncryptedMac.streamKey, iv: EncryptedMac.streamIV)
+                + Self.records(Self.pixelUpdate, key: newKey, iv: newIV)
+        }
+        try await wire.connect()
+        try await wire.waitFor("update raw")
+        await wire.session.disconnect()
+    }
+
+    // MARK: - Media that was not asked for
+
+    func testStandardSessionRefusesAMediaOffer() async throws {
+        let refusal = "refused: the server started a media stream that was not asked for"
+        for encoding: Int32 in [1103, 1010] {
+            // As if SetEncryption was removed from the capabilities.
+            let wire = await Wire(commands: [AppleEncryptedInput.messageType])
+            try await wire.connect()
+            let key = try XCTUnwrap(wire.sessionKey)
+            let offer = encoding == 1103
+                ? Script.keyUpdate(key: EncryptedMac.streamKey, iv: EncryptedMac.streamIV, sessionKey: key)
+                : Self.mediaMessageOne
+            await wire.connection.enqueueServerBytes(EncryptedMac.update(
+                EncryptedMac.rect(encoding: encoding, payload: offer)))
+            try await wire.waitFor(refusal)
+            XCTAssertFalse(wire.events.withLock { $0 }.contains("media"))
+        }
+    }
+
+    /// Beside the genuine key, in the last update that is still plaintext.
+    func testMediaBesideTheKeyIsRefused() async throws {
+        let wire = await Wire { key, _ in
+            EncryptedMac.update(
+                EncryptedMac.rect(encoding: 1103, payload: Script.keyUpdate(
+                    key: EncryptedMac.streamKey, iv: EncryptedMac.streamIV, sessionKey: key)),
+                EncryptedMac.rect(encoding: 1010, payload: Self.mediaMessageOne))
+        }
+        await wire.assertConnectRefused("the server started a media stream that was not asked for")
+        XCTAssertFalse(wire.events.withLock { $0 }.contains("media"))
+    }
+
+    // MARK: - A server without the session key
+
+    /// It can make up a wrapped key, but no record that passes the check. Both
+    /// directions use one key and IV, so it could send the viewer's own back.
+    func testTheViewersOwnRecordsAreRefused() async throws {
+        let wire = await Wire { _, _ in
+            Self.wrappedKeyUpdate(Data((0..<32).map { UInt8($0 + 1) }))
+        }
+        try await wire.connect()
+        try await wire.session.sendPointerEvent(buttonMask: 0, x: 1, y: 1)
+        let sent = await wire.connection.sentBytes()
+        let start = try XCTUnwrap(sent.range(of: Script.decryptReceived)).upperBound
+        XCTAssertGreaterThan(sent.count, start)
+        await wire.connection.enqueueServerBytes(Data(sent[start...]))
+        try await wire.waitFor("refused: the server sent this viewer's own encrypted data back")
+    }
+
+    // MARK: - Reconnect
+
+    @MainActor
+    func testARefusalIsNotDialedAgain() async throws {
+        let good = await Wire { key, _ in try! Self.keyThenPixels(key) }
+        let forged = await Wire { _, _ in Self.wrappedKeyUpdate(Data(repeating: 0x5a, count: 32)) }
+        let dials = OSAllocatedUnfairLock(initialState: 0)
+        var configuration = VNCConfiguration(
+            enableHighPerformanceMode: false, videoQualityMode: .standard,
+            reconnectionPolicy: VNCReconnectionPolicy(maximumAttempts: 3, initialDelay: 0.01))
+        configuration.transportProvider = { _, _ in
+            dials.withLock { $0 += 1; return $0 } == 1 ? good.connection : forged.connection
+        }
+        let session = VNCSession(configuration: configuration)
+        try await session.connect(credentials: VNCCredentials(
+            host: "mac.test", port: 5900, password: "p", username: "u"))
+        // connect() returns before the session has read the event for it.
+        for _ in 0..<1000 where !session.connectionState.isConnected {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertTrue(session.connectionState.isConnected)
+
+        await good.connection.finishServerStream()
+        for _ in 0..<1000 {
+            if case .failed = session.connectionState { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let refusal = VNCProtocolError.encryptionRefused(Self.replay)
+        XCTAssertEqual(session.connectionState, .failed(refusal.localizedDescription))
+        XCTAssertEqual(session.lastError, refusal)
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(dials.withLock { $0 }, 2)
+        session.disconnect()
+    }
+
+    // MARK: - Recorded blocks
+
+    func testSentBlocksAreBoundedAndNoneIsForgotten() {
+        func block(_ number: Int) -> Data {
+            withUnsafeBytes(of: UInt64(number).bigEndian) { Data(count: 8) + Data($0) }
+        }
+        var sent = AppleSentKeyBlocks()
+        for number in 0..<AppleSentKeyBlocks.limit { sent.record(block(number)) }
+        sent.record(block(0))
+        XCTAssertFalse(sent.isFull)
+        XCTAssertTrue(sent.mayContain(block(0)))
+        XCTAssertFalse(sent.mayContain(block(AppleSentKeyBlocks.limit)))
+        sent.record(block(AppleSentKeyBlocks.limit))
+        XCTAssertTrue(sent.isFull)
+        XCTAssertTrue(sent.mayContain(block(0)))
+        XCTAssertTrue(sent.mayContain(Data(repeating: 0xff, count: 16)), "every key is refused from here on")
+    }
+
+    /// Type 33 sends the RSA-wrapped session key and 128 bytes under it.
+    func testMacAuthenticationReportsItsCredentialBlocks() async throws {
+        let privateKey = try XCTUnwrap(SecKeyCreateRandomKey([
+            kSecAttrKeyType: kSecAttrKeyTypeRSA, kSecAttrKeySizeInBits: 2048,
+        ] as CFDictionary, nil))
+        let der = try XCTUnwrap(SecKeyCopyExternalRepresentation(
+            try XCTUnwrap(SecKeyCopyPublicKey(privateKey)), nil)) as Data
+        func length(_ count: Int) -> Data { Data([0, 0, UInt8(count >> 8), UInt8(count & 0xff)]) }
+        let body = Data([0, 1]) + length(der.count) + der + Data([0])
+        let connection = ScriptedRFBConnection()
+        await connection.enqueueServerBytes(length(body.count) + body + Data(count: 4))
+        let result = try await MacAuthenticator(username: "u", password: "p").authenticate(connection: connection)
+        let sent = await connection.sentBytes()
+        XCTAssertEqual(result.sentKeyBlocks.count, 128)
+        XCTAssertNotNil(sent.range(of: result.sentKeyBlocks))
+    }
+
+    // MARK: - Helpers
+
+    private static let mediaMessageOne: Data = {
+        var message = Data(count: 38)
+        message[1] = 36 // length
+        message[3] = 1 // version
+        message[5] = 1 // message 1
+        return message
+    }()
+
+    private static func wrappedKeyUpdate(_ wrapped: Data) -> Data {
+        EncryptedMac.update(EncryptedMac.rect(encoding: 1103, payload: Data([0, 0, 0, 1]) + wrapped))
+    }
+
+    private static func keyThenPixels(_ sessionKey: Data) throws -> Data {
+        try EncryptedMac.update(EncryptedMac.rect(encoding: 1103, payload: Script.keyUpdate(
+            key: EncryptedMac.streamKey, iv: EncryptedMac.streamIV, sessionKey: sessionKey)))
+            + EncryptedMac.encrypted(pixelUpdate)
+    }
+
+    private static func records(_ message: Data, key: Data, iv: Data) -> Data {
+        var records = Data()
+        _ = try! AppleComCryptionChannel(key: key, iv: iv)
+            .appendFramedRecords(of: message, firstPacketID: 0, to: &records)
+        return records
+    }
+
+    /// A type 30 login, then `reply` once the viewer asks for encryption.
+    private struct Wire: Sendable {
+        let session: TransportSession
+        let connection = ScriptedRFBConnection()
+        /// The viewer's login message.
+        let login = OSAllocatedUnfairLock<Data?>(initialState: nil)
+        let events = OSAllocatedUnfairLock(initialState: [String]())
+
+        var sessionKey: Data? {
+            login.withLock { $0 }.flatMap { Script.dhPeer.sessionKey(fromResponse: $0) }
+        }
+
+        init(
+            commands: [UInt8] = [0x12], username: String = "u",
+            encodings: [Encoding] = [.raw],
+            reply: (@Sendable (_ sessionKey: Data, _ login: Data) -> Data)? = nil
+        ) async {
+            let login = login
+            let answered = OSAllocatedUnfairLock(initialState: false)
+            await connection.enqueueServerBytes(Script.appleHandshake(dhAuth: true, serverCommands: commands))
+            await connection.setOnSend { data in
+                guard let sent = login.withLock({ $0 }) else {
+                    if Script.dhPeer.sessionKey(fromResponse: data) != nil { login.withLock { $0 = data } }
+                    return nil
+                }
+                guard let reply, data.range(of: Script.setEncryption) != nil,
+                      answered.withLock({ done in defer { done = true }; return !done }) else { return nil }
+                return reply(Script.dhPeer.sessionKey(fromResponse: sent)!, sent)
+            }
+            session = TransportSession(
+                host: "mac.test", port: 5900, password: "p", username: username,
+                preferredEncodings: encodings, connection: connection,
+                // High Performance wants one; no test gets as far as using it.
+                datagramProvider: { _, _, _ in throw VNCProtocolError.connectionClosed })
+        }
+
+        func connect() async throws {
+            let session = session, events = events
+            Task {
+                for await event in session.events {
+                    let name: String? = switch event {
+                    case .serverInit: "serverInit"
+                    case .stateChanged(.operational): "operational"
+                    case .mediaStreamOffer, .appleMediaUDPStarted, .appleMediaUnavailable: "media"
+                    case .error(.encryptionRefused(let detail)): "refused: " + detail
+                    case .disconnected: "disconnected"
+                    case .bell: "bell"
+                    case .clipboardContent, .appleClipboardReply: "clipboard"
+                    case .framebufferUpdate(let rects):
+                        "update " + rects.map { $0.0.encoding == .raw ? "raw" : "\($0.0.encoding.rawValue)" }
+                            .joined(separator: " ")
+                    default: nil
+                    }
+                    if let name { events.withLock { $0.append(name) } }
+                    if case .framebufferUpdate = event { try? await session.finishFramebufferUpdate() }
+                }
+            }
+            try await session.connect()
+        }
+
+        func assertConnectRefused(_ detail: String, line: UInt = #line) async {
+            do {
+                // Bounded: a missing refusal fails the test instead of hanging.
+                let limit = Task { [connection] in
+                    try await Task.sleep(for: .seconds(3))
+                    await connection.finishServerStream()
+                }
+                defer { limit.cancel() }
+                try await connect()
+                XCTFail("connect() succeeded", line: line)
+                await session.disconnect()
+            } catch {
+                XCTAssertEqual(error as? VNCProtocolError, .encryptionRefused(detail), line: line)
+            }
+        }
+
+        func waitFor(_ event: String, line: UInt = #line) async throws {
+            for _ in 0..<600 {
+                if events.withLock({ $0.contains(event) }) { return }
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            XCTFail("events \(events.withLock { $0 }) never showed \(event)", line: line)
         }
     }
 }

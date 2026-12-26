@@ -56,7 +56,7 @@ public struct MacAuthenticator: Authenticator, Sendable {
         }
 
         let aesKey = try generateAESKey()
-        let plainAuthBody = try buildPlainAuthenticationBody(
+        let (plainAuthBody, encryptedCredentials) = try buildPlainAuthenticationBody(
             rsaKey: rsaKey,
             aesKey: aesKey
         )
@@ -72,7 +72,7 @@ public struct MacAuthenticator: Authenticator, Sendable {
                 "Mac Auth: plain authentication failed (result=\(result))")
         }
 
-        return AuthenticationResult(appleSessionKey: aesKey)
+        return AuthenticationResult(appleSessionKey: aesKey, sentKeyBlocks: encryptedCredentials)
     }
 
     private func authenticateDHMode(
@@ -84,7 +84,8 @@ public struct MacAuthenticator: Authenticator, Sendable {
         try await sendLengthPrefixed(connection: connection, data: requestBody)
         log.info("Sent Type 33 RSA+DH authentication request (\(requestBody.count) bytes)")
 
-        let (_, _, responseBody) = try await parseDHParams(connection: connection, aesKey: aesKey)
+        let (_, _, responseBody, encryptedCredentials) = try await parseDHParams(
+            connection: connection, aesKey: aesKey)
         try await sendLengthPrefixed(connection: connection, data: responseBody)
         log.info("Sent Type 33 DH client response (\(responseBody.count) bytes)")
 
@@ -99,7 +100,7 @@ public struct MacAuthenticator: Authenticator, Sendable {
 
         // The server sends the normal RFB SecurityResult after this confirmation.
         // Leave that four-byte result for TransportSession.readSecurityResult().
-        return AuthenticationResult(appleSessionKey: aesKey)
+        return AuthenticationResult(appleSessionKey: aesKey, sentKeyBlocks: encryptedCredentials)
     }
 
     private func authenticateSRPMode(
@@ -228,7 +229,7 @@ public struct MacAuthenticator: Authenticator, Sendable {
     private func buildPlainAuthenticationBody(
         rsaKey: RSAPublicKey,
         aesKey: Data
-    ) throws -> Data {
+    ) throws -> (body: Data, encryptedCredentials: Data) {
         guard aesKey.count == kCCKeySizeAES128 else {
             throw VNCProtocolError.ioError("Type 33 AES key must be \(kCCKeySizeAES128) bytes")
         }
@@ -268,7 +269,7 @@ public struct MacAuthenticator: Authenticator, Sendable {
         authBody[136] = UInt8(rsaLen & 0xFF)
         authBody[137] = UInt8((rsaLen >> 8) & 0xFF)
         authBody.replaceSubrange(138..<138 + encryptedBlock.count, with: encryptedBlock)
-        return authBody
+        return (authBody, encryptedCredentials)
     }
 
     private func buildSRPAuthenticationBody(rsaKey: RSAPublicKey) throws -> Data {
@@ -340,11 +341,11 @@ public struct MacAuthenticator: Authenticator, Sendable {
     // MARK: - Phase 2: DH Key Exchange
 
     /// Reads and parses server DH params, computes DH keys, builds response.
-    /// Returns (sharedSecret, serverNonce, dhResponseData) — the response is NOT sent yet.
+    /// Returns (sharedSecret, serverNonce, dhResponseData, encryptedCredentials) — the response is NOT sent yet.
     private func parseDHParams(
         connection: any RFBConnection,
         aesKey: Data
-    ) async throws -> (Data, Data, Data) {
+    ) async throws -> (Data, Data, Data, Data) {
 
         // Step 1: Read server DH message
         let dhLen = try await readUInt32(connection: connection)
@@ -494,7 +495,7 @@ public struct MacAuthenticator: Authenticator, Sendable {
         }
 
         log.debug("Client DH response prepared: \(dhResponse.count) bytes")
-        return (sharedSecretData, serverNonce, dhResponse)
+        return (sharedSecretData, serverNonce, dhResponse, credentialMaterial)
     }
 
     // Phase 3 (key confirmation) is handled inline in authenticate()

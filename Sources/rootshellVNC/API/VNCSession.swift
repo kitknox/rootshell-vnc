@@ -3679,6 +3679,13 @@ public final class VNCSession {
             return
         }
 
+        // Somebody in between would be dialed again and again.
+        if let lastError, lastError.isEncryptionRefusal {
+            automaticRecoveryDeclined = true
+            connectionState = .failed(lastError.localizedDescription)
+            return
+        }
+
         // A loss surfacing right after a foreground edge is the suspended
         // socket being noticed, not a network fault. Sleeping out the backoff
         // before redialing a server that was never unreachable just adds a
@@ -4655,7 +4662,8 @@ public final class VNCSession {
         case .connectionClosed, .timeout, .ioError, .protocolViolation,
              .unexpectedMessage:
             return true
-        case .authenticationFailed, .unsupportedVersion, .unsupportedEncoding:
+        case .authenticationFailed, .unsupportedVersion, .unsupportedEncoding,
+             .encryptionRefused:
             return false
         }
     }
@@ -5934,6 +5942,8 @@ public final class VNCSession {
             return .connectionFailed(String(localized: "Connection timed out", bundle: .module))
         case .ioError(let detail):
             return .connectionFailed(detail)
+        case .encryptionRefused:
+            return .connectionFailed(error.localizedDescription)
         case .unsupportedVersion:
             return .unsupportedFeature(String(localized: "Server protocol version not supported", bundle: .module))
         case .unsupportedEncoding(let id):

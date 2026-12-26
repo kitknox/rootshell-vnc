@@ -28,6 +28,14 @@ public enum VNCProtocolError: Error, Sendable, Equatable, LocalizedError {
     /// Wrapped as a string description for Sendable + Equatable conformance.
     case ioError(String)
 
+    /// The stream would not be, or no longer is, encrypted with a key that
+    /// only the server knows. Dialing again does not make that right.
+    case encryptionRefused(String)
+
+    public var isEncryptionRefusal: Bool {
+        if case .encryptionRefused = self { true } else { false }
+    }
+
     // MARK: - LocalizedError
 
     public var errorDescription: String? {
@@ -48,6 +56,8 @@ public enum VNCProtocolError: Error, Sendable, Equatable, LocalizedError {
             return "The operation timed out."
         case .ioError(let detail):
             return "I/O error: \(detail)"
+        case .encryptionRefused(let detail):
+            return "Refused an unprotected connection: \(detail)"
         }
     }
 }
