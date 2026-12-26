@@ -39,6 +39,19 @@ public struct FramebufferRect: Sendable, Equatable {
         self.height = try reader.readUInt16()
         let encodingRaw = try reader.readInt32()
         self.encoding = Encoding(rawValue: encodingRaw)
+        // Reject the entire update before delivery. Skipping one rectangle
+        // would leave the persistent inflater behind the server's stream.
+        if isSuccessfulDesktopResize || encoding == .zlib || encoding == .zrle {
+            try FramebufferSizeLimit.check(width: width, height: height)
+        }
+    }
+
+    /// Tight needs the control byte to distinguish a clipped solid fill
+    /// from subencodings that decode the entire rectangle.
+    package func checkTightSize(control: UInt8) throws {
+        if control >> 4 != 8 {
+            try FramebufferSizeLimit.check(width: width, height: height)
+        }
     }
 
     /// Total pixel count for this rectangle.

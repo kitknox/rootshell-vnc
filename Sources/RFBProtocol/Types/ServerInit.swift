@@ -36,6 +36,7 @@ public struct ServerInit: Sendable, Equatable {
     public init(reader: inout MessageReader) throws {
         self.framebufferWidth = try reader.readUInt16()
         self.framebufferHeight = try reader.readUInt16()
+        try FramebufferSizeLimit.check(width: framebufferWidth, height: framebufferHeight)
         self.pixelFormat = try reader.readPixelFormat()
         self.name = try reader.readString()
     }
