@@ -397,6 +397,21 @@ final class AppleDisplaySelectionTests: XCTestCase {
         await session.disconnect()
     }
 
+    func testOversizedDisplayCannotBecomeTheTimeoutFallback() async throws {
+        let oversized = AppleDisplayInfo(
+            displayIndex: 7, originX: 4, originY: 0, width: 16_385, height: 16_384, flags: 0)
+        let (session, connection, firstUpdate) = try await connect(
+            displays: [Self.main, oversized], preferred: nil)
+        _ = await firstUpdate.value
+
+        let switched = try await session.selectAppleDisplay(oversized)
+
+        XCTAssertFalse(switched)
+        let sent = await connection.sentBytes()
+        XCTAssertEqual(count(setDisplay(7), in: sent), 0)
+        await session.disconnect()
+    }
+
     func testAllDisplaysSessionDoesNotSwitch() async throws {
         let (session, connection, firstUpdate) = try await connect(
             displays: [Self.main, Self.side], preferred: nil, displayCount: 2)

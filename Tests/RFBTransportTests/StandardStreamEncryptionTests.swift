@@ -202,6 +202,66 @@ final class StandardStreamEncryptionTests: XCTestCase {
         try await mac.waitFor(["disconnected"])
     }
 
+    func testOversizedZlibHeaderSplitAcrossComCryptionRecordsTerminatesSession() async throws {
+        try await assertEncryptedSizeViolation(.zlib, useComCryption: true)
+    }
+
+    func testOversizedZRLEHeaderInLegacyCBCRecordTerminatesSession() async throws {
+        try await assertEncryptedSizeViolation(.zrle, useComCryption: false)
+    }
+
+    private func assertEncryptedSizeViolation(
+        _ encoding: Encoding, useComCryption: Bool
+    ) async throws {
+        let connection = ScriptedRFBConnection()
+        await connection.enqueueServerBytes(Self.appleHandshake(dhAuth: true, serverCommands: []))
+        let negotiated = OSAllocatedUnfairLock<Data?>(initialState: nil)
+        await connection.setOnSend { data in
+            negotiated.withLock { key in
+                if key == nil { key = Self.dhPeer.sessionKey(fromResponse: data) }
+            }
+            return nil
+        }
+        let session = TransportSession(
+            host: "127.0.0.1", port: 5900, password: "p", username: "u",
+            preferredEncodings: [.appleH264, .mediaStreamOffer, encoding],
+            connection: connection, datagramProvider: { _, _, _ in -1 })
+        try await session.connect()
+        let key = try XCTUnwrap(negotiated.withLock { $0 })
+        let header = Self.framebufferUpdate(
+            encoding: encoding.rawValue, width: 16_385, height: 16_384, payload: Data())
+        let offer: Data
+        var records = Data()
+        if useComCryption {
+            // Switch to ComCryption and split the header across records.
+            offer = Self.keyUpdate(
+                key: EncryptedMac.streamKey, iv: EncryptedMac.streamIV, sessionKey: key)
+            records = try EncryptedMac.encrypted(header)
+        } else {
+            // A regular offer keeps the legacy AES-CBC control channel.
+            offer = Data(count: AppleMediaStreamOffer.wirePayloadSize)
+            let channel = try AESCBCChannel(sendKey: key, recvKey: key)
+            let record = try channel.encrypt(header)
+            records.append(contentsOf: [0, UInt8(record.count)])
+            records.append(record)
+        }
+        await connection.enqueueServerBytes(Self.framebufferUpdate(
+            encoding: Encoding.mediaStreamOffer.rawValue, payload: offer) + records)
+        // A swallowed parse error would surface as EOF instead of a size violation.
+        await connection.finishServerStream()
+        var error: VNCProtocolError?
+        var disconnected = false
+        for await event in session.events {
+            if case .error(let failure) = event { error = failure }
+            if case .disconnected = event { disconnected = true }
+        }
+        XCTAssertTrue(disconnected)
+        guard case .protocolViolation(let detail) = error else {
+            return XCTFail("Expected size violation for \(encoding), got \(String(describing: error))")
+        }
+        XCTAssertTrue(detail.contains("16385x16384"))
+    }
+
     func testNonAppleServerKeepsPlainStream() async throws {
         var script = ProtocolVersion.v3_8.wireBytes()
         script.append(contentsOf: [1, SecurityType.none.rawValue, 0, 0, 0, 0])
@@ -491,7 +551,7 @@ private struct EncryptedMac {
     }
 
     /// The update split across two records, packet IDs 0 and 1.
-    private static func encrypted(_ update: Data) throws -> Data {
+    fileprivate static func encrypted(_ update: Data) throws -> Data {
         let macSends = try AppleComCryptionChannel(key: streamKey, iv: streamIV)
         var records = Data()
         let next = try macSends.appendFramedRecords(of: update.prefix(9), firstPacketID: 0, to: &records)

@@ -64,6 +64,46 @@ final class OversizedRectangleTests: XCTestCase {
         }
     }
 
+    func testRejectedTightJPEGStillResetsStreamZero() throws {
+        let framebuffer = Framebuffer(width: 4, height: 1, pixelFormat: .bgra8888)
+        let renderer = FramebufferRenderer(framebuffer: framebuffer, pixelFormat: .bgra8888)
+        let row = FramebufferRect(x: 0, y: 0, width: 4, height: 1, encoding: .tight)
+        let oversized = FramebufferRect(
+            x: 0, y: 0, width: 16_385, height: 16_384, encoding: .tight)
+        // Four black and four white RGB pixels, each beginning a new zlib
+        // stream with Z_SYNC_FLUSH. Only the intervening JPEG requests a reset.
+        let black = Data([0, 12, 120, 156, 98, 96, 64, 0, 0, 0, 0, 0, 255, 255])
+        let white = Data([0, 12, 120, 156, 250, 255, 31, 1, 0, 0, 0, 0, 255, 255])
+        var jpeg = try jpegPayload()
+        jpeg[0] = 0x91
+        let result = renderer.applyBatch([(row, black), (oversized, jpeg), (row, white)])
+        XCTAssertEqual(result.issues.count, 1, "\(result.issues)")
+        let pixels = try XCTUnwrap(result.image?.dataProvider?.data as Data?)
+        XCTAssertEqual(Array(pixels.prefix(3)), [255, 255, 255])
+    }
+
+    func testRejectedSyntheticResizeDoesNotPublishGeometryOrDirtyTheFrame() {
+        let framebuffer = Framebuffer(width: 8, height: 8, pixelFormat: .bgra8888)
+        let renderer = FramebufferRenderer(framebuffer: framebuffer, pixelFormat: .bgra8888)
+        let rejected = FramebufferRect(
+            x: 0, y: 0, width: 16_385, height: 16_384, encoding: .desktopSize)
+        let result = renderer.applyBatch([(rejected, Data())], snapshot: false)
+        XCTAssertNil(result.resizedWidth)
+        XCTAssertNil(result.resizedHeight)
+        XCTAssertTrue(result.dirtyRects.isEmpty)
+        XCTAssertEqual(result.issues.count, 1)
+        XCTAssertEqual(framebuffer.width, 8)
+        XCTAssertEqual(framebuffer.height, 8)
+
+        let accepted = FramebufferRect(
+            x: 0, y: 0, width: 16, height: 12, encoding: .desktopSize)
+        let mixed = renderer.applyBatch([(accepted, Data()), (rejected, Data())], snapshot: false)
+        XCTAssertEqual(mixed.resizedWidth, 16)
+        XCTAssertEqual(mixed.resizedHeight, 12)
+        XCTAssertEqual(framebuffer.width, 16)
+        XCTAssertEqual(framebuffer.height, 12)
+    }
+
     /// One color for a rectangle takes no memory. It is still cut to the desktop.
     func testATooBigFillIsStillDrawn() throws {
         let pixels = try apply(Data([0x80, 10, 20, 30]), .tight, width: .max, height: .max)

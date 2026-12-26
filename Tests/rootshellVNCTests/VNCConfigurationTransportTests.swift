@@ -593,6 +593,106 @@ final class VNCConfigurationTransportTests: XCTestCase {
     }
 
     @MainActor
+    private func sizeLimitSession(_ connection: SuccessfulRFBConnection) -> VNCSession {
+        var configuration = VNCConfiguration(
+            videoQualityMode: .standard,
+            reconnectionPolicy: VNCReconnectionPolicy(isEnabled: false, maximumAttempts: 0))
+        configuration.transportProvider = { _, _ in connection }
+        return VNCSession(configuration: configuration)
+    }
+
+    @MainActor
+    func testOversizedServerInitFailsDuringHandshake() async throws {
+        let connection = SuccessfulRFBConnection(
+            name: "oversized", width: 16_385, height: 16_384,
+            recordsFramebufferUpdateRequests: true)
+        let session = sizeLimitSession(connection)
+        defer { session.disconnect() }
+        do {
+            try await session.connect(credentials: VNCCredentials(
+                host: "oversized.test", port: 5900, password: ""))
+            XCTFail("Accepted oversized ServerInit")
+        } catch VNCError.protocolError(.protocolViolation(let detail)) {
+            XCTAssertTrue(detail.contains("16385x16384"))
+        }
+        XCTAssertFalse(session.connectionState.isConnected)
+        let requests = await connection.framebufferUpdateRequestCount()
+        XCTAssertEqual(requests, 0)
+    }
+
+    @MainActor
+    private func assertSizeViolation(
+        _ update: Data, initialSize: UInt16 = 8,
+        file: StaticString = #filePath, line: UInt = #line
+    ) async throws {
+        let connection = SuccessfulRFBConnection(
+            name: "size-limit", width: initialSize, height: initialSize,
+            recordsFramebufferUpdateRequests: true)
+        let session = sizeLimitSession(connection)
+        defer { session.disconnect() }
+        try await session.connect(credentials: VNCCredentials(
+            host: "size-limit.test", port: 5900, password: ""))
+        let connected = await waitUntil { session.connectionState.isConnected }
+        XCTAssertTrue(connected, file: file, line: line)
+        let requests = await connection.framebufferUpdateRequestCount()
+        await connection.enqueueServerBytes(update)
+        let disconnected = await waitUntil { session.connectionState == .disconnected }
+        XCTAssertTrue(disconnected, file: file, line: line)
+        guard case .protocolViolation(let detail) = session.lastError else {
+            return XCTFail("Expected a protocol violation", file: file, line: line)
+        }
+        XCTAssertTrue(detail.contains("16385x16384"), file: file, line: line)
+        XCTAssertNil(session.currentImage, file: file, line: line)
+        let finalRequests = await connection.framebufferUpdateRequestCount()
+        XCTAssertEqual(finalRequests, requests, file: file, line: line)
+    }
+
+    @MainActor
+    func testOversizedCompressedUpdateTerminatesBeforeReadingPayload() async throws {
+        // Only send enough bytes to identify the subencoding. Waiting for a
+        // length or body would stall, and skipping a block loses inflater state.
+        for (encoding, prefix) in [
+            (Encoding.zlib, Data()), (.zrle, Data()),
+            (.tight, Data([0x00])), (.tight, Data([0x90])),
+        ] {
+            var update = Data([0, 0, 0, 1])
+            update.append(Self.rectangleHeader(
+                x: 0, y: 0, width: 16_385, height: 16_384, encoding: encoding.rawValue))
+            update.append(prefix)
+            try await assertSizeViolation(update)
+        }
+    }
+
+    @MainActor
+    func testOversizedDeferredDisplayUnionTerminatesBeforeResize() async throws {
+        let update = Self.appleDisplayInfoFramebufferUpdate([
+            AppleDisplayInfo(displayIndex: 0, originX: 0, originY: 0,
+                             width: 8192, height: 16_384, flags: 0),
+            AppleDisplayInfo(displayIndex: 1, originX: 8192, originY: 0,
+                             width: 8193, height: 16_384, flags: 0),
+        ])
+        try await assertSizeViolation(update, initialSize: 0)
+    }
+
+    @MainActor
+    func testOversizedTightFillStillPresentsAndContinues() async throws {
+        let connection = SuccessfulRFBConnection(name: "fill", width: 8, height: 8)
+        let session = sizeLimitSession(connection)
+        defer { session.disconnect() }
+        try await session.connect(credentials: VNCCredentials(
+            host: "fill.test", port: 5900, password: ""))
+        var update = Data([0, 0, 0, 1])
+        update.append(Self.rectangleHeader(
+            x: 0, y: 0, width: .max, height: .max, encoding: Encoding.tight.rawValue))
+        update.append(contentsOf: [0x8F, 10, 20, 30])
+        await connection.enqueueServerBytes(update)
+        let presented = await waitUntil { session.currentImage != nil }
+        XCTAssertTrue(presented)
+        XCTAssertTrue(session.connectionState.isConnected)
+        XCTAssertEqual(session.currentImage?.width, 8)
+    }
+
+    @MainActor
     func testSessionRecoversAllDeferredServerInitDimensionVariants() async throws {
         let recoveredWidth: UInt16 = 16
         let recoveredHeight: UInt16 = 8

@@ -2400,6 +2400,7 @@ public actor TransportSession {
         var reader = MessageReader(data: headerData)
         let width = try reader.readUInt16()
         let height = try reader.readUInt16()
+        try FramebufferSizeLimit.check(width: width, height: height)
         let pf = try reader.readPixelFormat()
         let nameLen = try reader.readUInt32()
 
@@ -3588,6 +3589,7 @@ public actor TransportSession {
     private func readTightRectanglePayload(rect: FramebufferRect) async throws -> Data {
         let controlData = try await readControlChannel(exactly: 1)
         let control = controlData[controlData.startIndex]
+        try rect.checkTightSize(control: control)
         let compression = control >> 4
         var payload = controlData
         let tightPixelSize = pixelFormat.bitsPerPixel == 32
@@ -4657,6 +4659,7 @@ public actor TransportSession {
             && display.width > 0 && display.height > 0
             && display.width <= UInt32(UInt16.max)
             && display.height <= UInt32(UInt16.max)
+            && FramebufferSizeLimit.allows(width: Int(display.width), height: Int(display.height))
     }
 
     /// Ask for a display without changing the user's choice: the session's
@@ -5067,6 +5070,9 @@ public actor TransportSession {
     /// this keeps the existing media session and decoder timeline intact.
     private func acceptFramebufferResize(width: UInt16, height: UInt16) async throws {
         guard width > 0, height > 0 else { return }
+        // Display selection and deferred Apple layouts can synthesize a
+        // resize without passing through the wire rectangle parser.
+        try FramebufferSizeLimit.check(width: width, height: height)
         guard width != fbWidth || height != fbHeight else { return }
 
         let oldWidth = fbWidth
@@ -5821,37 +5827,13 @@ public actor TransportSession {
 
         if appleMediaComCryptionChannel != nil || appleEncryptedControlChannel != nil {
             while let encryptedRecord = nextAppleEncryptedControlRecord() {
+                // Only a decryption failure can justify trying the legacy
+                // channel. Once decrypted, a parsing error belongs to the
+                // read loop, even for a header split across several records.
+                var record: AppleComCryptionChannel.Record?
                 if appleMediaComCryptionChannel != nil {
                     do {
-                        let record = try decryptAppleMediaComCryptionRecord(encryptedRecord)
-                        dumpAppleMediaPlaintextIfRequested(record.payload)
-                        dumpAppleMediaServerRecordIfRequested(record.payload)
-                        if isAppleFileTransferRecord(record.payload) {
-                            try await ingestAppleDecryptedRFBPayload(record.payload)
-                            continue
-                        }
-                        plaintextPrefix = record.plaintextPrefix
-                        decryptError = describeAppleMediaPlaintext(record.payload)
-                        if try await handleAppleMediaServerControlIfPresent(record.payload) {
-                            continue
-                        }
-                        let isAVCMediaRecord = findAppleAVCMediaMessage(
-                            in: record.payload) != nil
-                        _ = try await handleAppleAVCServerMediaMessageIfPresent(record.payload)
-                        try await sendAppleMediaPostAnswerViewerInfoIfNeeded(for: record.payload)
-                        let startsRFBRecord = record.payload.first.map(
-                            isAppleRFBServerMessageType) ?? false
-                        let isRFBRecord = !appleDecryptedRFBBuffer.isEmpty
-                            || startsRFBRecord
-                        if !isAVCMediaRecord, isRFBRecord {
-                            try await ingestAppleDecryptedRFBPayload(record.payload)
-                        }
-
-                        let candidatePackets = extractAppleMediaRTPPackets(from: record.payload)
-                        for packet in confirmedAppleMediaRTPPackets(from: candidatePackets) {
-                            emitAppleMediaRTPPacket(packet)
-                        }
-                        continue
+                        record = try decryptAppleMediaComCryptionRecord(encryptedRecord)
                     } catch {
                         if encryptedRecord.count >= 1024 {
                             decryptError = "Apple ComCryption: \(error.localizedDescription)"
@@ -5860,39 +5842,42 @@ public actor TransportSession {
                     }
                 }
 
-                if let channel = appleEncryptedControlChannel {
+                let plaintext: Data
+                if let record {
+                    plaintext = record.payload
+                    dumpAppleMediaPlaintextIfRequested(plaintext)
+                } else if let channel = appleEncryptedControlChannel {
                     do {
-                        let plaintext = try channel.decrypt(encryptedRecord)
-                        dumpAppleMediaServerRecordIfRequested(plaintext)
-                        if isAppleFileTransferRecord(plaintext) {
-                            try await ingestAppleDecryptedRFBPayload(plaintext)
-                            continue
-                        }
-                        plaintextPrefix = Data(plaintext.prefix(64))
-                        decryptError = describeAppleMediaPlaintext(plaintext)
-                        if try await handleAppleMediaServerControlIfPresent(plaintext) {
-                            continue
-                        }
-                        let isAVCMediaRecord = findAppleAVCMediaMessage(
-                            in: plaintext) != nil
-                        _ = try await handleAppleAVCServerMediaMessageIfPresent(plaintext)
-                        try await sendAppleMediaPostAnswerViewerInfoIfNeeded(for: plaintext)
-                        let startsRFBRecord = plaintext.first.map(
-                            isAppleRFBServerMessageType) ?? false
-                        let isRFBRecord = !appleDecryptedRFBBuffer.isEmpty
-                            || startsRFBRecord
-                        if !isAVCMediaRecord, isRFBRecord {
-                            try await ingestAppleDecryptedRFBPayload(plaintext)
-                        }
-                        let candidatePackets = extractAppleMediaRTPPackets(from: plaintext)
-                        for packet in confirmedAppleMediaRTPPackets(from: candidatePackets) {
-                            emitAppleMediaRTPPacket(packet)
-                        }
+                        plaintext = try channel.decrypt(encryptedRecord)
                     } catch {
                         decryptError = error.localizedDescription
+                        continue
                     }
                 } else {
                     decryptError = "Apple encrypted channel is unavailable"
+                    continue
+                }
+
+                dumpAppleMediaServerRecordIfRequested(plaintext)
+                if isAppleFileTransferRecord(plaintext) {
+                    try await ingestAppleDecryptedRFBPayload(plaintext)
+                    continue
+                }
+                plaintextPrefix = record?.plaintextPrefix ?? Data(plaintext.prefix(64))
+                decryptError = describeAppleMediaPlaintext(plaintext)
+                if try await handleAppleMediaServerControlIfPresent(plaintext) {
+                    continue
+                }
+                let isAVCMediaRecord = findAppleAVCMediaMessage(in: plaintext) != nil
+                _ = try await handleAppleAVCServerMediaMessageIfPresent(plaintext)
+                try await sendAppleMediaPostAnswerViewerInfoIfNeeded(for: plaintext)
+                let startsRFBRecord = plaintext.first.map(isAppleRFBServerMessageType) ?? false
+                if !isAVCMediaRecord, !appleDecryptedRFBBuffer.isEmpty || startsRFBRecord {
+                    try await ingestAppleDecryptedRFBPayload(plaintext)
+                }
+                let candidatePackets = extractAppleMediaRTPPackets(from: plaintext)
+                for packet in confirmedAppleMediaRTPPackets(from: candidatePackets) {
+                    emitAppleMediaRTPPacket(packet)
                 }
             }
 
@@ -5968,7 +5953,14 @@ public actor TransportSession {
     /// incomplete data remains buffered for the next call.
     func ingestAppleDecryptedRFBPayload(_ payload: Data) async throws {
         appleDecryptedRFBBuffer.append(payload)
-        try await drainAppleDecryptedRFBBuffer()
+        do {
+            try await drainAppleDecryptedRFBBuffer()
+        } catch {
+            // Incomplete messages return normally. A failed message cannot
+            // be resumed, so release its storage before the session closes.
+            appleDecryptedRFBBuffer.removeAll(keepingCapacity: false)
+            throw error
+        }
         let limit = appleDecryptedRFBBufferLimit
         if appleDecryptedRFBBuffer.count > limit {
             log.error(
@@ -6170,9 +6162,7 @@ public actor TransportSession {
                 // only true for an encoding whose framing we know. For a
                 // content encoding we cannot frame, no amount of further data
                 // resolves it: the drain wedges permanently and the decrypted
-                // buffer grows forever behind it. Throwing does not help here
-                // either, because the control-record reader treats decrypt and
-                // parse failures as non-fatal. Name it and resynchronize: the
+                // buffer grows forever behind it. Resynchronize instead: the
                 // ingest heuristic only feeds records that begin with a known
                 // RFB message type once the buffer is empty, so dropping the
                 // wedged bytes lets the channel pick up the next clean record.

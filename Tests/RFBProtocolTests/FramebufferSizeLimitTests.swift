@@ -11,6 +11,13 @@ final class FramebufferSizeLimitTests: XCTestCase {
         return try FramebufferRect(reader: &reader)
     }
 
+    func testInclusiveLimitAndInvalidDimensions() throws {
+        XCTAssertNoThrow(try rect(16_384, 16_384, encoding: Encoding.desktopSize.rawValue))
+        XCTAssertThrowsError(try rect(16_385, 16_384, encoding: Encoding.desktopSize.rawValue))
+        XCTAssertFalse(FramebufferSizeLimit.allows(width: .max, height: 2))
+        XCTAssertFalse(FramebufferSizeLimit.allows(width: -1, height: 1))
+    }
+
     func testRealDesktopsFit() throws {
         XCTAssertEqual(try rect(4 * 6016, 3384, encoding: -223).width, 24064)
         XCTAssertEqual(try rect(4 * 6016, 2 * 3384, encoding: -223).height, 6768)

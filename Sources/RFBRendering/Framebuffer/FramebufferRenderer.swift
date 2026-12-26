@@ -173,7 +173,10 @@ public final class FramebufferRenderer: @unchecked Sendable {
 
             case .desktopSize, .extendedDesktopSize:
                 guard rect.isSuccessfulDesktopResize else { continue }
-                handleDesktopResize(width: rect.width, height: rect.height)
+                guard handleDesktopResize(width: rect.width, height: rect.height) else {
+                    issues.append("Rejected desktop resize \(rect.width)x\(rect.height)")
+                    continue
+                }
                 resizedWidth = rect.width
                 resizedHeight = rect.height
                 dirtyRegion.markFull()
@@ -297,12 +300,15 @@ public final class FramebufferRenderer: @unchecked Sendable {
         framebuffer.createImage()
     }
 
-    /// Handle desktop resize.
-    public func handleDesktopResize(width: UInt16, height: UInt16) {
+    /// Returns whether the requested geometry was accepted, including a
+    /// same-size resize that requires no reallocation.
+    @discardableResult
+    public func handleDesktopResize(width: UInt16, height: UInt16) -> Bool {
         guard width > 0, height > 0,
-              FramebufferSizeLimit.allows(width: Int(width), height: Int(height)) else { return }
+              FramebufferSizeLimit.allows(width: Int(width), height: Int(height)) else { return false }
         framebuffer.resize(width: Int(width), height: Int(height))
         surfacePool.markFullDirty(width: framebuffer.width, height: framebuffer.height)
+        return true
     }
 }
 
@@ -329,9 +335,12 @@ final class TightEncodingRenderer {
         var offset = data.startIndex
         let control = data[offset]
         offset += 1
+        // A local batch may continue after rejecting this rectangle. Its
+        // reset flags still govern the streams used by later rectangles.
         for stream in 0..<4 where control & (1 << stream) != 0 {
             try inflaters[stream]?.reset()
         }
+        try rect.checkTightSize(control: control)
 
         let compression = control >> 4
         let compact = usesCompactPixels(pixelFormat)
@@ -379,7 +388,6 @@ final class TightEncodingRenderer {
         to framebuffer: Framebuffer,
         pixelFormat: PixelFormat
     ) throws {
-        try FramebufferSizeLimit.check(width: rect.width, height: rect.height)
         var filter: UInt8 = 0
         if compression & 0x04 != 0 {
             guard offset < data.endIndex else {
@@ -472,7 +480,6 @@ final class TightEncodingRenderer {
         rect: FramebufferRect,
         to framebuffer: Framebuffer
     ) throws {
-        try FramebufferSizeLimit.check(width: rect.width, height: rect.height)
         guard let source = CGImageSourceCreateWithData(jpeg as CFData, nil),
               let image = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
             throw RenderingError.decompressionFailed("Invalid Tight JPEG image")
