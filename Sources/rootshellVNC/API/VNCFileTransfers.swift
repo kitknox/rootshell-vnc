@@ -221,8 +221,18 @@ public final class VNCFileTransferController {
     // MARK: - Session plumbing
 
     func updateSupport(upload: Bool, download: Bool) {
+        // An observer can disconnect inside either setter. Its pending write
+        // then lands after transportDidEnd has cleared the flags.
+        let transport = session?.activeTransport
         canUpload = upload
+        guard session?.activeTransport === transport else {
+            canUpload = false
+            return
+        }
         canDownload = download
+        if session?.activeTransport !== transport {
+            canDownload = false
+        }
     }
 
     func transportDidEnd() {

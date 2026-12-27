@@ -2673,9 +2673,11 @@ public final class VNCSession {
         case .serverInit(let serverInit):
             await refreshClipboardCapabilities(from: transport)
             await refreshHandshakeDiagnostics(from: transport)
-            fileTransfers.updateSupport(
-                upload: await transport.supportsAppleFileUpload,
-                download: await transport.supportsAppleFileDownload)
+            let upload = await transport.supportsAppleFileUpload
+            let download = await transport.supportsAppleFileDownload
+            guard transportSession === transport else { return }
+            fileTransfers.updateSupport(upload: upload, download: download)
+            guard transportSession === transport else { return }
             await handleServerInit(serverInit)
 
         case .framebufferUpdate(let rects):
@@ -2880,6 +2882,7 @@ public final class VNCSession {
     }
 
     func handleServerInit(_ serverInit: ServerInit) async {
+        let transport = transportSession
         logger.info("Connected: \(serverInit.name) (\(serverInit.framebufferWidth)x\(serverInit.framebufferHeight))")
 
         // ServerInit allocates a new framebuffer even when a reconnect kept
@@ -2897,6 +2900,10 @@ public final class VNCSession {
         diagnostics.serverInit = serverInit
         diagnostics.handshakeCompleteTime = Date()
 
+        // A host can disconnect from a property observer or while the render queue
+        // installs the framebuffer. Neither path should publish a late connection.
+        guard transportSession === transport else { return }
+
         // A capture backend can finish the RFB handshake before it knows the
         // desktop geometry (KDE/PipeWire and Apple's media path both do this
         // in the wild). Retire the previous renderer, but keep the connection
@@ -2907,6 +2914,7 @@ public final class VNCSession {
             _ = await applyStandardFramebufferGeometry(
                 width: serverInit.framebufferWidth,
                 height: serverInit.framebufferHeight)
+            guard transportSession === transport else { return }
         } else {
             logger.warning(
                 "ServerInit has deferred framebuffer geometry "

@@ -1,4 +1,5 @@
 import XCTest
+import Observation
 import CoreGraphics
 import CoreImage
 import CoreVideo
@@ -104,7 +105,7 @@ private actor SuccessfulRFBConnection: RFBConnection {
     init(
         name: String,
         version: ProtocolVersion = .v3_8,
-        supportsServerScaling: Bool = false,
+        appleCommands: [UInt8] = [],
         width: UInt16 = 1024,
         height: UInt16 = 768,
         recordsFramebufferUpdateRequests: Bool = false
@@ -115,7 +116,8 @@ private actor SuccessfulRFBConnection: RFBConnection {
         script.append(Self.serverInitMessage(
             width: width,
             height: height,
-            name: name, supportsServerScaling: supportsServerScaling))
+            name: name,
+            appleCommands: appleCommands))
         self.serverBytes = script
         self.recordsFramebufferUpdateRequests =
             recordsFramebufferUpdateRequests
@@ -198,16 +200,19 @@ private actor SuccessfulRFBConnection: RFBConnection {
     private nonisolated static func serverInitMessage(
         width: UInt16,
         height: UInt16,
-        name: String, supportsServerScaling: Bool
+        name: String,
+        appleCommands: [UInt8]
     ) -> Data {
         var data = Data()
         data.append(contentsOf: [UInt8(width >> 8), UInt8(width & 0xff)])
         data.append(contentsOf: [UInt8(height >> 8), UInt8(height & 0xff)])
         data.append(PixelFormat.bgra8888.wireBytes())
         var nameBytes = Data()
-        if supportsServerScaling {
+        if !appleCommands.isEmpty {
             nameBytes = Data(count: AppleServerCapabilities.serverInitPrefixByteCount)
-            nameBytes[7] = 0x80 // command 8
+            for command in appleCommands {
+                nameBytes[6 + Int(command >> 3)] |= 0x80 >> (command & 7)
+            }
         }
         nameBytes.append(Data(name.utf8))
         let length = UInt32(nameBytes.count)
@@ -328,7 +333,8 @@ final class VNCConfigurationTransportTests: XCTestCase {
     @MainActor
     func testFullQualityDesktopSizeReplacesNativeDisplayRegionsAfterScaling() async throws {
         let connection = SuccessfulRFBConnection(
-            name: "Mac", version: .apple, supportsServerScaling: true,
+            name: "Mac", version: .apple,
+            appleCommands: [AppleServerCapabilities.serverScalingCommand],
             width: 3456, height: 2234)
         let session = VNCSession(configuration: VNCConfiguration(
             videoQualityMode: .fullQuality, streamResolution: .half,
@@ -1331,6 +1337,68 @@ final class VNCConfigurationTransportTests: XCTestCase {
         XCTAssertEqual(session.configuration.videoQualityMode, .standard)
         XCTAssertEqual(session.configuration.displaySizingMode, .matchClient)
         XCTAssertNotNil(session.highPerformanceFallbackReason)
+    }
+
+    @MainActor
+    func testDisconnectDuringServerInitKeepsTheSessionClosed() async throws {
+        let commands = [
+            AppleFileTransferProtocol.uploadRequestMessageType,
+            AppleFileTransferProtocol.dragOutRequestMessageType,
+            AppleFileTransferProtocol.dragMessageType,
+            AppleFileTransferProtocol.fileCopyMessageType,
+        ]
+        enum CloseAt: CaseIterable { case never, clipboard, upload, download, serverName }
+        for point in CloseAt.allCases {
+            let closeEarly = point != .never
+            let connection = SuccessfulRFBConnection(
+                name: "Mac", version: .apple, appleCommands: commands)
+            let files: VNCFileTransferController
+            var didConnect = false
+            do {
+                let session = VNCSession(configuration: VNCConfiguration(
+                    videoQualityMode: .standard, transportProvider: { _, _ in connection }))
+                files = session.fileTransfers
+                _ = session.addConnectionStateObserver { state in
+                    if state.isConnected { didConnect = true }
+                }
+                switch point {
+                case .never:
+                    break
+                case .clipboard:
+                    _ = session.addClipboardCapabilityObserver { [weak session] in
+                        session?.disconnect()
+                    }
+                case .upload, .download, .serverName:
+                    withObservationTracking {
+                        if point == .serverName {
+                            _ = session.serverName
+                        } else {
+                            _ = point == .upload ? files.canUpload : files.canDownload
+                        }
+                    } onChange: { [weak session] in
+                        MainActor.assumeIsolated { session?.disconnect() }
+                    }
+                }
+                do {
+                    try await session.connect(credentials: VNCCredentials(host: "test.invalid", password: ""))
+                } catch is CancellationError where closeEarly {}
+                let reachedState = await waitUntil { didConnect || session.connectionState == .disconnected }
+                XCTAssertTrue(reachedState, "\(point)")
+                if closeEarly {
+                    XCTAssertEqual(session.connectionState, .disconnected, "\(point)")
+                } else {
+                    XCTAssertTrue(files.canUpload)
+                    XCTAssertTrue(files.canDownload)
+                    session.disconnect()
+                }
+            }
+            // Wait for the session to be released before checking the transfer flags.
+            let finished = await waitUntil { files.session == nil }
+            XCTAssertTrue(finished, "\(point)")
+            XCTAssertEqual(didConnect, !closeEarly, "\(point)")
+            XCTAssertFalse(files.canUpload, "\(point)")
+            XCTAssertFalse(files.canDownload, "\(point)")
+        }
     }
 
     @MainActor
