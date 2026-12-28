@@ -1,4 +1,5 @@
 import XCTest
+import rootshellVNC
 import RFBProtocol
 @testable import RFBTransport
 
@@ -2862,6 +2863,321 @@ final class TransportSessionScriptedTests: XCTestCase {
             Self.occurrenceCount(of: request(incremental: true), in: sent), incrementalBefore,
             "A request beside the subscription ignores its interval and its pause")
         await session.disconnect()
+    }
+
+    private static func refreshScript(
+        width: UInt16 = 8, height: UInt16 = 8, displays: [AppleDisplayInfo] = []
+    ) -> Data {
+        var script = ProtocolVersion.apple.wireBytes()
+        script.append(contentsOf: [1, SecurityType.none.rawValue, 0, 0, 0, 0])
+        script.append(serverInitMessage(width: width, height: height, name: "refresh"))
+        let layout = displays.map {
+            (rectangleHeader(
+                x: 0, y: 0, width: 0, height: 0, encoding: Encoding.serverDisplayInfo.rawValue),
+             appleDisplayInfoPayload($0))
+        }
+        // A white type-0 tile for the real decoder, or a transport-only
+        // bootstrap record for the multi-display fixture.
+        let base = width == 8 && height == 8
+            ? Data([0, 0, 0, 8, 0, 15, 25, 0, 0, 7, 0, 0])
+            : Data([0, 0, 0, 1, 0])
+        script.append(framebufferUpdate(layout + [(
+            rectangleHeader(x: 0, y: 0, width: width, height: height, encoding: 1011), base)]))
+        return script
+    }
+
+    func testPauseAndResumeRetryAfterFailedWrites() async throws {
+        let connection = ScriptedRFBConnection()
+        await connection.enqueueServerBytes(Self.refreshScript())
+        let session = TransportSession(
+            host: "scripted.test", port: 5900, password: "",
+            preferredEncodings: Self.appleDCTEncodings,
+            autoUpdateIntervalMilliseconds: 150, connection: connection)
+        await session.setFramebufferUpdateSink { [weak session] _ in
+            Task { try? await session?.finishDirectFramebufferUpdate() }
+            return true
+        }
+        try await session.connect()
+        let subscribed = await Self.waitUntil { await session.canPauseFramebufferUpdates }
+        XCTAssertTrue(subscribed)
+        for paused in [true, false] {
+            await connection.failNextSend()
+            do {
+                try await session.setFramebufferUpdatesPaused(paused)
+                XCTFail("The failed write must be reported")
+            } catch VNCProtocolError.ioError { }
+            let before = await connection.sentBytes()
+            let success = try await session.setFramebufferUpdatesPaused(paused)
+            XCTAssertTrue(success)
+            try await session.setFramebufferUpdatesPaused(paused)
+            let after = await connection.sentBytes()
+            XCTAssertEqual(after, before + ClientMessage.appleAutoFramebufferUpdate(
+                intervalMilliseconds: paused ? -1 : 150,
+                x: 0, y: 0, width: 8, height: 8).serialize())
+        }
+        // Resume must follow a suspended pause even though the last committed
+        // state is still "running" when the resume is submitted.
+        let before = await connection.sentBytes()
+        await connection.holdSends()
+        let pause = Task { try await session.setFramebufferUpdatesPaused(true) }
+        let held = await Self.waitUntil { await connection.heldSendCount == 1 }
+        XCTAssertTrue(held)
+        let release = Task {
+            try await Task.sleep(for: .milliseconds(20))
+            await connection.releaseSends()
+        }
+        let resumed = try await session.setFramebufferUpdatesPaused(false)
+        try await release.value
+        let paused = try await pause.value
+        XCTAssertTrue(paused && resumed)
+        let after = await connection.sentBytes()
+        let expected = [Int32(-1), 150].reduce(into: before) { data, interval in
+            data.append(ClientMessage.appleAutoFramebufferUpdate(
+                intervalMilliseconds: interval, x: 0, y: 0, width: 8, height: 8).serialize())
+        }
+        XCTAssertEqual(after, expected)
+        await session.disconnect()
+    }
+
+    func testFullRefreshFallbackRequiresEveryBaseAndDecodeCredit() {
+        let display = AppleDisplayInfo(
+            displayIndex: 1, originX: 0, originY: 0, width: 16, height: 8, flags: 0)
+        let other = AppleDisplayInfo(
+            displayIndex: 2, originX: 16, originY: 4, width: 8, height: 8, flags: 0)
+        let targets = FullFramebufferRefresh.targets(
+            width: 16, height: 8, displays: [display, other], screens: [])
+        XCTAssertEqual(targets, [.init(minX: 0, minY: 0, maxX: 16, maxY: 8)])
+
+        var refresh = FullFramebufferRefresh(id: UUID(), targets: targets)
+        let left = FramebufferRect(
+            x: 0, y: 0, width: 8, height: 8, encoding: .appleMultiVariantScreenshare)
+        let right = FramebufferRect(
+            x: 8, y: 0, width: 8, height: 8, encoding: .appleMultiVariantScreenshare)
+        let base = Data([0, 0, 0, 1, 0])
+        let refinement = Data([0, 0, 0, 1, 1])
+        refresh.ingest([(left, base), (right, refinement)], outstanding: 1)
+        XCTAssertFalse(refresh.hasBase)
+        XCTAssertFalse(refresh.prepareSnapshot(at: .now + .seconds(3), outstanding: 1))
+        refresh.ingest([(right, base)], outstanding: 2)
+        refresh.acknowledge()
+        XCTAssertFalse(refresh.prepareSnapshot(at: .now + .seconds(3), outstanding: 1))
+        refresh.acknowledge()
+        XCTAssertFalse(refresh.prepareSnapshot(at: .now, outstanding: 0))
+        var moving = refresh
+        XCTAssertFalse(moving.prepareSnapshot(at: .now + .seconds(3), outstanding: 1))
+        moving.acknowledge()
+        XCTAssertTrue(moving.prepareSnapshot(at: .now + .seconds(3), outstanding: 0))
+        refresh.ingest([(left, refinement), (right, refinement)], outstanding: 1)
+        XCTAssertFalse(refresh.prepareSnapshot(at: .now + .seconds(3), outstanding: 1))
+        refresh.acknowledge()
+        XCTAssertTrue(refresh.finished)
+    }
+
+    func testFullRefreshWaitsForBothDisplaysButNotTheGap() async throws {
+        let connection = ScriptedRFBConnection()
+        await connection.enqueueServerBytes(Self.refreshScript(width: 32, height: 16, displays: [
+            AppleDisplayInfo(displayIndex: 1, originX: -16, originY: -4, width: 16, height: 16, flags: 0),
+            AppleDisplayInfo(displayIndex: 2, originX: 0, originY: 0, width: 16, height: 8, flags: 0),
+        ]))
+        let session = TransportSession(
+            host: "scripted.test", port: 5900, password: "",
+            preferredEncodings: Self.appleDCTEncodings, displayCount: 2, connection: connection)
+        var events = session.events.makeAsyncIterator()
+        try await session.connect()
+        while let event = await events.next() {
+            if case .framebufferUpdate = event { break }
+        }
+        try await session.finishFramebufferUpdate()
+        try await session.requestFullFramebuffer()
+        for (x, y, height): (UInt16, UInt16, UInt16) in [(0, 0, 16), (16, 4, 8)] {
+            await connection.enqueueServerBytes(Self.framebufferUpdate([(
+                Self.rectangleHeader(x: x, y: y, width: 16, height: height, encoding: 0),
+                Data(repeating: 0, count: 16 * Int(height) * 4))]))
+            guard case .framebufferUpdate = await events.next() else {
+                return XCTFail("Expected a display update")
+            }
+            let pending = await session.isFullFramebufferPending
+            XCTAssertTrue(pending, "Wait for the decoder to return credit")
+            try await session.finishFramebufferUpdate()
+            let complete = await !session.isFullFramebufferPending
+            XCTAssertEqual(complete, x == 16)
+        }
+        await session.disconnect()
+    }
+
+    func testFullRefreshNativeReceiveBoundaryIncludesTCPReadAhead() async throws {
+        let fixture = try LoopbackRFBFixture(serverBytes: Data([1, 2, 3, 4]))
+        defer { fixture.close() }
+        let tcp = TCPConnection(
+            host: "127.0.0.1", port: fixture.port,
+            maxDialAttempts: 1, dialRetryBackoffNanos: 0, connectTimeoutSeconds: 3,
+            socksProxyResolver: { _, _ in nil })
+        try await tcp.connect()
+        _ = try await tcp.read(exactly: 1)
+        let boundary = await tcp.receiveProgress()
+        let received = try XCTUnwrap(boundary)
+        let alreadyBuffered = received()
+        XCTAssertLessThanOrEqual(alreadyBuffered, 3)
+        _ = try await tcp.read(exactly: 3)
+        XCTAssertEqual(received(), 3, "Reading from the TCP buffer must not double count bytes")
+        try fixture.sendServerBytes(Data([5, 6]))
+        _ = try await tcp.read(exactly: 2)
+        XCTAssertEqual(received(), 5)
+        await tcp.close()
+    }
+
+    func testFullRefreshExcludesCompleteAndPartialBufferedUpdates() async throws {
+        let connection = ScriptedRFBConnection()
+        await connection.enqueueServerBytes(Self.refreshScript())
+        let session = TransportSession(
+            host: "scripted.test", port: 5900, password: "",
+            preferredEncodings: Self.appleDCTEncodings, connection: connection)
+        let received = LockedIntCounter()
+        await session.setFramebufferUpdateSink { _ in received.increment(); return true }
+        try await session.connect()
+        let bootstrapped = await Self.waitUntil { received.value == 1 }
+        XCTAssertTrue(bootstrapped)
+        try await session.finishDirectFramebufferUpdate()
+
+        let old = Self.framebufferUpdate([(
+            Self.rectangleHeader(x: 0, y: 0, width: 8, height: 8, encoding: 0),
+            Data(repeating: 0, count: 256))])
+        // One read supplies three in-flight updates, a buffered fourth, and
+        // the start of a fifth. Neither buffered message is a refresh reply.
+        await connection.enqueueServerBytes(old + old + old + old + old.prefix(3))
+        let blocked = await Self.waitUntil { received.value == 4 }
+        XCTAssertTrue(blocked)
+        try await session.requestFullFramebuffer()
+        for _ in 0..<3 { try await session.finishDirectFramebufferUpdate() }
+        await connection.enqueueServerBytes(old.dropFirst(3))
+        let drained = await Self.waitUntil { received.value == 6 }
+        XCTAssertTrue(drained)
+        for _ in 0..<2 { try await session.finishDirectFramebufferUpdate() }
+        let hasBase = await session.hasFullFramebufferBase
+        XCTAssertFalse(hasBase)
+        await connection.enqueueServerBytes(old)
+        let fresh = await Self.waitUntil { received.value == 7 }
+        XCTAssertTrue(fresh)
+        try await session.finishDirectFramebufferUpdate()
+        let pending = await session.isFullFramebufferPending
+        XCTAssertFalse(pending)
+        await session.disconnect()
+    }
+
+    @MainActor
+    private static func connectedRefreshViewer(
+        _ connection: ScriptedRFBConnection, tracing: Bool = false
+    ) async throws -> VNCSession {
+        await connection.enqueueServerBytes(refreshScript())
+        let viewer = VNCSession(configuration: VNCConfiguration(
+            videoQualityMode: .standard, enableRemoteAudio: false, enableProtocolTrace: tracing,
+            transportProvider: { _, _ in connection }))
+        try await viewer.connect(credentials: VNCCredentials(host: "scripted.test", password: ""))
+        let subscription = ClientMessage.appleAutoFramebufferUpdate(
+            intervalMilliseconds: 0, x: 0, y: 0, width: 8, height: 8).serialize()
+        let ready = await waitUntil { await connection.sentBytes().range(of: subscription) != nil }
+        XCTAssertTrue(ready)
+        return viewer
+    }
+
+    @MainActor
+    func testFullRefreshRejectsOldRefinementAndAcceptsFreshBase() async throws {
+        let connection = ScriptedRFBConnection()
+        let viewer = try await Self.connectedRefreshViewer(connection)
+        defer { viewer.disconnect() }
+        let request = ClientMessage.framebufferUpdateRequest(
+            incremental: false, x: 0, y: 0, width: 8, height: 8).serialize()
+        let header = Self.rectangleHeader(x: 0, y: 0, width: 8, height: 8, encoding: 1011)
+        let skip = Self.framebufferUpdate([(header, Data([0, 0, 0, 4, 1, 0, 0, 0]))])
+        await connection.setOnSend { $0 == request ? skip : nil }
+        let stale = await viewer.refreshedImage(timeout: .milliseconds(100))
+        XCTAssertNil(stale, "A skip-only refinement of the old image supplies no new base")
+
+        let base = Self.framebufferUpdate([(header, Data([0, 0, 0, 8, 0, 15, 25, 0, 0, 7, 0, 0]))])
+        await connection.setOnSend { $0 == request ? base + skip : nil }
+        let fresh = await viewer.refreshedImage(timeout: .seconds(1))
+        XCTAssertEqual(fresh?.width, 8)
+    }
+
+    @MainActor
+    func testFullRefreshRejectsFailedDecodeOnBothDeliveryPaths() async throws {
+        // Tracing sends the batch through the event stream instead of the direct sink.
+        for tracing in [false, true] {
+            let connection = ScriptedRFBConnection()
+            let viewer = try await Self.connectedRefreshViewer(connection, tracing: tracing)
+            defer { viewer.disconnect() }
+            let request = ClientMessage.framebufferUpdateRequest(
+                incremental: false, x: 0, y: 0, width: 8, height: 8).serialize()
+            let damaged = Self.framebufferUpdate([(
+                Self.rectangleHeader(x: 0, y: 0, width: 8, height: 8, encoding: Encoding.zlib.rawValue),
+                Data([0, 0, 0, 4, 0xff, 0xff, 0xff, 0xff]))])
+            await connection.setOnSend { $0 == request ? damaged : nil }
+            let failed = await viewer.refreshedImage(timeout: .seconds(1))
+            XCTAssertNil(failed, "An undecodable full frame must not return the old white image")
+            let valid = Self.framebufferUpdate([(
+                Self.rectangleHeader(x: 0, y: 0, width: 8, height: 8, encoding: 0),
+                Data(repeating: 0, count: 256))])
+            await connection.setOnSend { $0 == request ? valid : nil }
+            let recovered = await viewer.refreshedImage(timeout: .seconds(1))
+            XCTAssertNotNil(recovered, "The failed batch still owes the transport its credit")
+        }
+    }
+
+    @MainActor
+    func testFullRefreshCapturesRefinedBatchBeforeNextCoarseUpdate() async throws {
+        let connection = ScriptedRFBConnection()
+        let viewer = try await Self.connectedRefreshViewer(connection)
+        defer { viewer.disconnect() }
+        let request = ClientMessage.framebufferUpdateRequest(
+            incremental: false, x: 0, y: 0, width: 8, height: 8).serialize()
+        let header = Self.rectangleHeader(x: 0, y: 0, width: 8, height: 8, encoding: 1011)
+        let black = Self.framebufferUpdate([(header, Data([
+            0, 0, 0, 16, 0, 15, 25, 0, 0, 7, 0x30, 0, 0, 0, 0, 0, 0, 0, 0, 0]))])
+        let refinement = Self.framebufferUpdate([(header, Data([0, 0, 0, 4, 1, 0, 0, 0]))])
+        let white = Self.framebufferUpdate([(header, Data([0, 0, 0, 8, 0, 15, 25, 0, 0, 7, 0, 0]))])
+        await connection.setOnSend { $0 == request ? black + refinement + white : nil }
+        let image = await viewer.refreshedImage(timeout: .seconds(1))
+        let pixels = try XCTUnwrap(image?.dataProvider?.data)
+        XCTAssertEqual(CFDataGetBytePtr(pixels)?[0], 0, "The next coarse white tile arrived too early")
+        let resumed = await Self.waitUntil {
+            await viewer.currentStatistics()?.transport.framebufferUpdateCount == 4
+        }
+        XCTAssertTrue(resumed, "The white update must be released after capture")
+    }
+
+    @MainActor
+    func testFullRefreshDeadlineIncludesBlockedAndQueuedWrites() async throws {
+        let connection = ScriptedRFBConnection()
+        let viewer = try await Self.connectedRefreshViewer(connection)
+        defer { viewer.disconnect() }
+        let before = await connection.sentBytes()
+        await connection.holdSends()
+        // A regression should fail instead of hanging the test forever.
+        let safety = Task {
+            try await Task.sleep(for: .seconds(2))
+            await connection.releaseSends()
+        }
+        defer { safety.cancel() }
+        for _ in 0..<2 {
+            let image = await viewer.refreshedImage(timeout: .milliseconds(100))
+            XCTAssertNil(image)
+            let held = await connection.heldSendCount
+            XCTAssertEqual(held, 1, "Return while the first send is still blocked")
+        }
+        let cancelled = Task { await viewer.refreshedImage(timeout: .seconds(5)) }
+        await Task.yield()
+        cancelled.cancel()
+        let cancelledImage = await cancelled.value
+        XCTAssertNil(cancelledImage)
+        await connection.releaseSends()
+        let paused = await viewer.setPictureUpdatesPaused(true)
+        XCTAssertTrue(paused)
+        let after = await connection.sentBytes()
+        let request = ClientMessage.framebufferUpdateRequest(
+            incremental: false, x: 0, y: 0, width: 8, height: 8).serialize()
+        let pause = ClientMessage.appleAutoFramebufferUpdate(
+            intervalMilliseconds: -1, x: 0, y: 0, width: 8, height: 8).serialize()
+        XCTAssertEqual(after, before + request + pause, "Expired queued writes must not reach the server")
     }
 
     func testAppleStandardAccumulatesPartialDCTBaseCoverageBeforeAutoUpdates() async throws {

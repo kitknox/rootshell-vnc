@@ -98,6 +98,34 @@ final class AppleDisplaySelectionTests: XCTestCase {
         await session.disconnect()
     }
 
+    func testFullRefreshDoesNotCombinePixelsAcrossSameSizeSwitch() async throws {
+        let displays = [Self.side, Self.twin]
+        let (session, connection, firstUpdate) = try await connect(displays: displays, preferred: nil)
+        _ = await firstUpdate.value
+        try await session.requestFullFramebuffer()
+        let left = nextUpdates(of: session, until: .raw)
+        await connection.enqueueServerBytes(rawUpdate(x: 0, y: 0))
+        _ = await left.value
+
+        let switched = try await session.selectAppleDisplay(Self.twin)
+        XCTAssertTrue(switched)
+        let confirmation = nextUpdates(of: session, until: .desktopSize)
+        await connection.enqueueServerBytes(layoutUpdate(displays))
+        _ = await confirmation.value
+
+        let right = nextUpdates(of: session, until: .raw)
+        await connection.enqueueServerBytes(rawUpdate(x: 1, y: 0))
+        _ = await right.value
+        let pending = await session.isFullFramebufferPending
+        XCTAssertTrue(pending, "The left pixel came from the previous display")
+        let replacement = nextUpdates(of: session, until: .raw)
+        await connection.enqueueServerBytes(rawUpdate(x: 0, y: 0))
+        _ = await replacement.value
+        let complete = await !session.isFullFramebufferPending
+        XCTAssertTrue(complete)
+        await session.disconnect()
+    }
+
     func testASecondDisplayThatAppearsIsAnsweredWithASelection() async throws {
         let (session, connection, firstUpdate) = try await connect(
             displays: [Self.main], preferred: nil)

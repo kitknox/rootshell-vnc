@@ -19,6 +19,31 @@ final class StandardStreamEncryptionTests: XCTestCase {
         XCTAssertEqual(Self.decryptReceived, Data([0x12, 0x00, 0x00, 0x02, 0x00, 0x01, 0x00, 0x00]))
     }
 
+    func testFullRefreshSkipsEncryptedRecordAlreadyPartlyBuffered() async throws {
+        let mac = try await EncryptedMac.start(reply: .keyOnly, answersAtOnce: false)
+        let sender = try AppleComCryptionChannel(key: EncryptedMac.streamKey, iv: EncryptedMac.streamIV)
+        let fill = Self.framebufferUpdate(
+            encoding: Encoding.tight.rawValue, width: 1920, height: 1080, payload: Data([0x80, 1, 2, 3]))
+        var old = Data()
+        let next = try sender.appendFramedRecords(of: fill, firstPacketID: 0, to: &old)
+        var fresh = Data()
+        _ = try sender.appendFramedRecords(of: fill, firstPacketID: next, to: &fresh)
+
+        // The key update and the start of an older encrypted record share a read.
+        await mac.connection.enqueueServerBytes(mac.reply + old.prefix(5))
+        try await mac.connected()
+        try await mac.session.requestFullFramebuffer()
+        await mac.connection.enqueueServerBytes(old.dropFirst(5))
+        try await mac.waitFor(["encrypted", "update 7"])
+        let hasBase = await mac.session.hasFullFramebufferBase
+        XCTAssertFalse(hasBase)
+        await mac.connection.enqueueServerBytes(fresh)
+        try await mac.waitFor(["update 7", "update 7"])
+        let received = await mac.session.hasFullFramebufferBase
+        XCTAssertTrue(received)
+        await mac.session.disconnect()
+    }
+
     func testMacSwitchesBothDirectionsAfterKeyUpdate() async throws {
         let mac = try await EncryptedMac.connect()
         let encryption = await mac.session.handshakeInfo.contentEncryption
@@ -370,6 +395,7 @@ final class StandardStreamEncryptionTests: XCTestCase {
 /// advertises 1103, for the key replies) at once or on `answer()`.
 private struct EncryptedMac {
     enum Reply {
+        case keyOnly
         /// Key update, then one raw update split across two encrypted records.
         case keyUpdate
         /// Key update and a raw rect in one plaintext update, then an
@@ -418,6 +444,7 @@ private struct EncryptedMac {
                 encoding: 1103,
                 payload: Tests.keyUpdate(key: streamKey, iv: streamIV, sessionKey: sessionKey))
             switch kind {
+            case .keyOnly: return update(keyRect)
             case .keyUpdate: return update(keyRect) + encryptedUpdate
             case .keyWithPixels: return update(keyRect, pixelRect) + encryptedUpdate
             case .pixelsThenKey: return update(pixelRect, keyRect) + encryptedUpdate
