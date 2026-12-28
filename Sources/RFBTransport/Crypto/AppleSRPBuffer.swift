@@ -20,17 +20,15 @@ struct AppleSRPServerConfirmation: Sendable, Equatable {
 }
 
 enum AppleSRPBuffer {
-    static func clientInitialRequest(
-        username: String,
-        options: String,
-        digest: String = "sha512",
-        group: String = "rfc5054_4096"
-    ) throws -> Data {
+    /// Type 33 SRP request: `s("") s(username) s("") o("")`, as Apple's client
+    /// sends it. The Mac reads the account from the second field; type 36 sends
+    /// it in the first. The nonce would only serve to resume a session.
+    static func securityType33Request(username: String) throws -> Data {
         var fields = Data()
-        try appendUTF8(digest, to: &fields)
-        try appendUTF8(group, to: &fields)
+        try appendUTF8("", to: &fields)
         try appendUTF8(username, to: &fields)
-        try appendOpaque(Data(options.utf8), to: &fields)
+        try appendUTF8("", to: &fields)
+        try appendOpaque(Data(), to: &fields)
         return wrapped(fields)
     }
 
@@ -71,11 +69,21 @@ enum AppleSRPBuffer {
         return try readChallengeFields(&reader, stepCode: 0)
     }
 
-    static func parseServerConfirmation(_ data: Data) throws -> AppleSRPServerConfirmation {
-        var reader = Reader(data)
-        let step = try reader.readUInt32()
-        var sectionReader = Reader(try reader.readSection())
-        return try readConfirmationFields(&sectionReader, step: step)
+    /// A Mac sends step 2 for both success and refusal. Only step 2 with
+    /// an empty section means a refused login (`nil`).
+    static func parseServerConfirmation(_ data: Data) throws -> AppleSRPServerConfirmation? {
+        if data == Data([0, 0, 0, 2, 0, 0]) { return nil }
+
+        do {
+            var reader = Reader(data)
+            let step = try reader.readUInt32()
+            var sectionReader = Reader(try reader.readSection())
+            try reader.requireFullyRead()
+            return try readConfirmationFields(&sectionReader, step: step)
+        } catch VNCProtocolError.authenticationFailed(let detail) {
+            // The shared SRP reader reports malformed fields as authentication errors.
+            throw VNCProtocolError.protocolViolation("Mac Auth SRP: malformed confirmation (\(detail))")
+        }
     }
 
     static func parseSecurityType36Confirmation(_ data: Data) throws -> AppleSRPServerConfirmation {

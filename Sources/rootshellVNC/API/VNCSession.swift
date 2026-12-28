@@ -4530,6 +4530,7 @@ public final class VNCSession {
             preferredEncodings: configuration.effectiveEncodings,
             preferFullQualityVideo: configuration.videoQualityMode == .fullQuality,
             targetFrameRate: configuration.targetFrameRate,
+            requiresSRPForMacAuthentication: configuration.requiresSRPForMacAuthentication,
             autoUpdateIntervalMilliseconds: Int32(clamping: configuration.standardUpdateIntervalMilliseconds),
             displayCount: configuration.displayCount,
             requestsVirtualDisplays:

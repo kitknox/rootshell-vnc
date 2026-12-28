@@ -854,6 +854,7 @@ public actor TransportSession {
     /// advertise the 60-fps receiver capability when this is at least 60;
     /// explicitly configured lower-rate paths leave those bits clear.
     private let requestedFrameRate: Int
+    private let requiresSRPForMacAuthentication: Bool
     /// Whether the selected mode asks Apple to create client-sized virtual
     /// displays. Physical "All Displays" is one combined receiver; multiple
     /// independent receivers belong to this virtual-display path.
@@ -1069,6 +1070,7 @@ public actor TransportSession {
         preferredEncodings: [Encoding]? = nil,
         preferFullQualityVideo: Bool = false,
         targetFrameRate: Int = 60,
+        requiresSRPForMacAuthentication: Bool = false,
         autoUpdateIntervalMilliseconds: Int32 = 0,
         displayCount: Int = 1,
         requestsVirtualDisplays: Bool = false,
@@ -1146,6 +1148,7 @@ public actor TransportSession {
         self.certificateValidationHandler = certificateValidationHandler
         self.requestedDisplayCount = min(2, max(1, displayCount))
         self.requestedFrameRate = max(1, min(120, targetFrameRate))
+        self.requiresSRPForMacAuthentication = requiresSRPForMacAuthentication
         self.autoUpdateIntervalMilliseconds = max(0, autoUpdateIntervalMilliseconds)
         self.requestsVirtualDisplays = requestsVirtualDisplays
         self.requestedStreamResolution = streamResolution
@@ -2456,6 +2459,7 @@ public actor TransportSession {
                 password: password
             )
             macAuth.securityTypeAlreadySent = securityTypeSentSeparately
+            macAuth.requiresSRP = requiresSRPForMacAuthentication
             authenticator = macAuth
         case .vencrypt:
             authenticator = VeNCryptAuthenticator(

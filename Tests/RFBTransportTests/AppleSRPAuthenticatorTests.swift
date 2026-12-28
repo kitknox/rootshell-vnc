@@ -2,6 +2,8 @@ import XCTest
 import BigInt
 import CryptoKit
 import RFBProtocol
+import Security
+import rootshellVNC
 @testable import RFBTransport
 
 /// Security type 36 against an in-test SRP server. The server is first pinned
@@ -24,11 +26,11 @@ final class AppleSRPAuthenticatorTests: XCTestCase {
 
     func testAuthenticatesAndDerivesSessionKey() async throws {
         let server = try TestSRPServer(password: "secret", iterations: 1000)
-        let script = ScriptedType36Server(server: server, username: "kit")
+        let script = ScriptedType36Server(server: server, username: "user1")
         let connection = ScriptedRFBConnection()
         await connection.setOnSend { script.respond(to: $0) }
 
-        let result = try await AppleSRPAuthenticator(username: "kit", password: "secret")
+        let result = try await AppleSRPAuthenticator(username: "user1", password: "secret")
             .authenticate(connection: connection)
 
         let key = try XCTUnwrap(script.sessionKey)
@@ -38,12 +40,12 @@ final class AppleSRPAuthenticatorTests: XCTestCase {
 
     func testRejectedProofIsAuthenticationFailure() async throws {
         let server = try TestSRPServer(password: "secret", iterations: 1000)
-        let script = ScriptedType36Server(server: server, username: "kit")
+        let script = ScriptedType36Server(server: server, username: "user1")
         let connection = ScriptedRFBConnection()
         await connection.setOnSend { script.respond(to: $0) }
 
         do {
-            _ = try await AppleSRPAuthenticator(username: "kit", password: "wrong")
+            _ = try await AppleSRPAuthenticator(username: "user1", password: "wrong")
                 .authenticate(connection: connection)
             XCTFail("Expected a wrong password to fail")
         } catch let error as VNCProtocolError {
@@ -53,12 +55,12 @@ final class AppleSRPAuthenticatorTests: XCTestCase {
 
     func testMismatchedServerProofFails() async throws {
         let server = try TestSRPServer(password: "secret", iterations: 1000)
-        let script = ScriptedType36Server(server: server, username: "kit", corruptM2: true)
+        let script = ScriptedType36Server(server: server, username: "user1", corruptM2: true)
         let connection = ScriptedRFBConnection()
         await connection.setOnSend { script.respond(to: $0) }
 
         do {
-            _ = try await AppleSRPAuthenticator(username: "kit", password: "secret")
+            _ = try await AppleSRPAuthenticator(username: "user1", password: "secret")
                 .authenticate(connection: connection)
             XCTFail("Expected a forged server proof to fail")
         } catch let error as VNCProtocolError {
@@ -104,7 +106,7 @@ final class AppleSRPAuthenticatorTests: XCTestCase {
         await connection.enqueueServerBytes(challenge)
         await connection.finishServerStream()
         do {
-            _ = try await AppleSRPAuthenticator(username: "kit", password: "secret")
+            _ = try await AppleSRPAuthenticator(username: "user1", password: "secret")
                 .authenticate(connection: connection)
             XCTFail("Expected the challenge to be rejected")
         } catch let error as VNCProtocolError {
@@ -198,5 +200,223 @@ private final class ScriptedType36Server: @unchecked Sendable {
                 return nil
             }
         }
+    }
+}
+
+/// The SRP mode of security type 33, with the RSA key exchange in front. The
+/// layout of the request is the one that Apple's client sends.
+final class MacAuthenticatorSRPTests: XCTestCase {
+
+    func testRequiredSRPAuthenticatesAndSendsNoPlainLogin() async throws {
+        let mac = try ScriptedType33SRPMac(password: "secret")
+        let result = try await login(to: mac, password: "secret")
+        let key = try XCTUnwrap(mac.sessionKey)
+        XCTAssertEqual(result.appleSessionKey, Data(SHA256.hash(data: key).prefix(16)))
+        XCTAssertEqual(mac.account, "user1")
+        XCTAssertTrue(mac.options?.contains("replay_detection") == true)
+        XCTAssertEqual(mac.modes, [2, 2])
+    }
+
+    @MainActor
+    func testRequiredSRPRefusalReachesSessionWithoutPlainRetry() async throws {
+        let mac = try ScriptedType33SRPMac(password: "other")
+        let connection = ScriptedRFBConnection()
+        let version = ProtocolVersion.apple.wireBytes()
+        await connection.enqueueServerBytes(version + Data([3, 30, 33, 36]))
+        await connection.setOnSend { sent in
+            sent == version ? nil : mac.respond(to: sent)
+        }
+        await connection.finishServerStream()
+
+        var configuration = VNCConfiguration(transportProvider: { _, _ in connection })
+        configuration.securityPolicy = .macAuthentication
+        configuration.requiresSRPForMacAuthentication = true
+        let session = VNCSession(configuration: configuration)
+        defer { session.disconnect() }
+        do {
+            try await session.connect(credentials: VNCCredentials(
+                host: "mac.invalid", password: "secret", username: "user1"))
+            XCTFail("Expected the Mac to refuse the proof")
+        } catch VNCError.authenticationFailed(let reason) {
+            XCTAssertEqual(reason, MacAuthenticator.refusedSRPLogin)
+        }
+        XCTAssertEqual(mac.modes, [2, 2])
+    }
+
+    @MainActor
+    func testRequiredType33DeclinesOtherOfferedTypes() async throws {
+        let connection = ScriptedRFBConnection()
+        let version = ProtocolVersion.apple.wireBytes()
+        await connection.enqueueServerBytes(version + Data([2, 30, 36]))
+        await connection.finishServerStream()
+
+        var configuration = VNCConfiguration(transportProvider: { _, _ in connection })
+        configuration.securityPolicy = .macAuthentication
+        configuration.requiresSRPForMacAuthentication = true
+        let session = VNCSession(configuration: configuration)
+        defer { session.disconnect() }
+        do {
+            try await session.connect(credentials: VNCCredentials(
+                host: "mac.invalid", password: "secret", username: "user1"))
+            XCTFail("Expected the session to require type 33")
+        } catch VNCError.authenticationFailed {
+            let sent = await connection.sentBytes()
+            XCTAssertEqual(sent, version, "The client must stop before selecting another type")
+        }
+    }
+
+    func testForgedServerProofFails() async throws {
+        await assertFails(
+            try ScriptedType33SRPMac(password: "secret", corruptM2: true),
+            .authenticationFailed("Mac Auth SRP: server proof did not match"))
+    }
+
+    func testOnlyExactType33RefusalIsReportedAsRejectedLogin() throws {
+        let refusal = Data([0, 0, 0, 2, 0, 0])
+        XCTAssertNil(try AppleSRPBuffer.parseServerConfirmation(refusal))
+
+        let message = TestSRPServer.confirmationMessage(m2: Data(count: 64))
+        let confirmation = SRPWireFields.uint32(2) + SRPWireFields.uint16(message.count - 4) + message.dropFirst(4)
+        var malformed = (0..<refusal.count).map { Data(refusal.prefix($0)) }
+        malformed += [
+            Data([0, 0, 0, 1, 0, 0]), // Different step, empty section.
+            Data([0, 0, 0, 2, 0, 1]), // Missing section byte.
+            refusal + Data([0]),       // Extra byte after an empty section.
+            Data([0, 0, 0, 2, 0, 4, 0, 0, 0, 0]), // Missing proof and other fields.
+            confirmation + Data([0]), // Trailing byte outside a valid section.
+        ]
+        for body in malformed {
+            XCTAssertThrowsError(try AppleSRPBuffer.parseServerConfirmation(body)) { error in
+                guard case VNCProtocolError.protocolViolation = error else {
+                    return XCTFail("Expected a protocol violation for \(Array(body)), got \(error)")
+                }
+            }
+        }
+    }
+
+    /// Its ciphertext did not fit into the request, which ended the process.
+    func testOversizedRSAKeyFails() async throws {
+        // RSAPublicKey in DER: an odd modulus of 8192 bits and 65537.
+        let modulus = Data([0x02, 0x82, 0x04, 0x01, 0x00]) + Data(repeating: 0xFF, count: 1024)
+        let key = Data([0x30, 0x82, 0x04, 0x0A]) + modulus + Data([0x02, 0x03, 0x01, 0x00, 0x01])
+        await assertFails(
+            try ScriptedType33SRPMac(password: "secret", offeredKey: key),
+            .authenticationFailed("Mac Auth: the server's RSA key is too large"))
+    }
+
+    func testHugeAnswerIsNotRead() async throws {
+        await assertFails(
+            try ScriptedType33SRPMac(password: "secret", challenge: Data([0xFF, 0xFF, 0xFF, 0xFF])),
+            .protocolViolation("Mac Auth SRP: invalid message length 4294967295"))
+    }
+
+    func testIncompleteScriptedReplyFailsAtEOF() async throws {
+        await assertFails(
+            try ScriptedType33SRPMac(password: "secret", challenge: Data([0, 0, 0, 7, 0])),
+            .connectionClosed)
+    }
+
+    private func login(to mac: ScriptedType33SRPMac, password: String) async throws -> AuthenticationResult {
+        let connection = ScriptedRFBConnection()
+        await connection.setOnSend { mac.respond(to: $0) }
+        // Replies are synchronous. An unexpected read must fail instead of waiting forever.
+        await connection.finishServerStream()
+        var authenticator = MacAuthenticator(username: "user1", password: password)
+        authenticator.requiresSRP = true
+        return try await authenticator.authenticate(connection: connection)
+    }
+
+    private func assertFails(
+        _ mac: @autoclosure () throws -> ScriptedType33SRPMac, _ expected: VNCProtocolError,
+        line: UInt = #line
+    ) async {
+        do {
+            _ = try await login(to: mac(), password: "secret")
+            XCTFail("Expected the login to fail", line: line)
+        } catch {
+            XCTAssertEqual(error as? VNCProtocolError, expected, line: line)
+        }
+    }
+}
+
+private final class ScriptedType33SRPMac: @unchecked Sendable {
+    private let lock = NSLock()
+    private let server: TestSRPServer
+    private let privateKey: SecKey
+    private let publicKey: Data
+    private let corruptM2: Bool
+    private let challenge: Data?
+    private var _modes: [UInt8] = []
+    private var _account: String?
+    private var _options: String?
+    private var _sessionKey: Data?
+
+    init(password: String, offeredKey: Data? = nil, corruptM2: Bool = false, challenge: Data? = nil) throws {
+        server = try TestSRPServer(password: password, iterations: 1000)
+        privateKey = try XCTUnwrap(SecKeyCreateRandomKey(
+            [kSecAttrKeyType: kSecAttrKeyTypeRSA, kSecAttrKeySizeInBits: 2048] as CFDictionary, nil))
+        publicKey = try offeredKey ?? XCTUnwrap(
+            SecKeyCopyPublicKey(privateKey).flatMap { SecKeyCopyExternalRepresentation($0, nil) }) as Data
+        self.corruptM2 = corruptM2
+        self.challenge = challenge
+    }
+
+    var modes: [UInt8] { lock.withLock { _modes } }
+    var account: String? { lock.withLock { _account } }
+    var options: String? { lock.withLock { _options } }
+    var sessionKey: Data? { lock.withLock { _sessionKey } }
+
+    func respond(to sent: Data) -> Data? {
+        lock.withLock {
+            let sent = Data(sent)
+            if sent.first == 0x21 {
+                let body = Data([0, 1]) + SRPWireFields.uint32(UInt32(publicKey.count)) + publicKey + Data([0])
+                return SRPWireFields.uint32(UInt32(body.count)) + body
+            }
+            // u32 length, version, "RSA1", mode, u16 length, content.
+            guard sent.count >= 14 else {
+                XCTFail("Truncated type 33 request")
+                return nil
+            }
+            _modes.append(sent[11])
+            let length = (Int(sent[12]) << 8) | Int(sent[13])
+            guard sent[11] == 2, length <= sent.count - 14 else {
+                XCTFail("Expected a type 33 SRP request with a valid content length")
+                return nil
+            }
+            let content = sent.subdata(in: 14..<14 + length)
+            if _modes.count == 1 {
+                guard let plain = SecKeyCreateDecryptedData(
+                    privateKey, .rsaEncryptionPKCS1, content as CFData, nil) as Data? else {
+                    XCTFail("The request is not encrypted to the server's key")
+                    return nil
+                }
+                var fields = SRPWireFields(unwrapping: Data(count: 4) + plain)
+                XCTAssertEqual(fields.string(), "")
+                _account = fields.string()
+                XCTAssertEqual(fields.string(), "")
+                XCTAssertEqual(fields.opaque().count, 0)
+                return challenge ?? Self.reply(step: 1, server.challengeMessage)
+            }
+            var fields = SRPWireFields(unwrapping: Data(count: 4) + content)
+            let a = fields.mpi()
+            let m1 = fields.opaque()
+            _options = fields.string()
+            XCTAssertEqual(fields.opaque().count, 16)
+            guard let verified = server.verify(a: a, m1: m1) else {
+                return Data([0, 0, 0, 6, 0, 0, 0, 2, 0, 0])
+            }
+            _sessionKey = verified.key
+            var m2 = verified.m2
+            if corruptM2 { m2[m2.startIndex] ^= 0xFF }
+            return Self.reply(step: 2, TestSRPServer.confirmationMessage(m2: m2))
+        }
+    }
+
+    /// The type 36 message without its outer length, behind a step and a u16 length.
+    private static func reply(step: UInt32, _ message: Data) -> Data {
+        let buffer = Data(message.dropFirst(4))
+        let body = SRPWireFields.uint32(step) + SRPWireFields.uint16(buffer.count) + buffer
+        return SRPWireFields.uint32(UInt32(body.count)) + body
     }
 }
