@@ -204,6 +204,21 @@ UDP-hostile networks, and `.fullQuality` for lossless framebuffer updates on a
 fast network. High Performance `.adaptive` mode requires direct UDP reachability
 and is automatically unavailable when a custom transport provider is installed.
 
+### Require Mac Authentication with SRP
+
+To require type 33 with SRP, set both options before creating the session and
+provide the Mac account's short name as `username`.
+
+```swift
+configuration.securityPolicy = .macAuthentication
+configuration.requiresSRPForMacAuthentication = true
+```
+
+The policy selects type 33. The flag disables plain login within type 33, so a
+refused proof ends the connection attempt. With `.automatic`, the flag alone
+still allows other security types. Leave the diagnostic override
+`ROOTSHELL_VNC_SECURITY_TYPE` unset when testing this policy.
+
 ## Developing
 
 Open `Examples/rootshell-vnc/rootshell-vnc.xcodeproj` to run the standalone

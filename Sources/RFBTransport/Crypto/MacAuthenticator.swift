@@ -154,11 +154,9 @@ public struct MacAuthenticator: Authenticator, Sendable {
         log.info("Sent Type 33 SRP client proof (\(evidenceBody.count) bytes)")
 
         let confirmationBody = try await readSRPMessage(connection: connection)
-        guard confirmationBody.count > 6 else {
-            // The Mac answers the same in all of these cases.
+        guard let confirmation = try AppleSRPBuffer.parseServerConfirmation(confirmationBody) else {
             throw VNCProtocolError.authenticationFailed(Self.refusedSRPLogin)
         }
-        let confirmation = try AppleSRPBuffer.parseServerConfirmation(confirmationBody)
         guard confirmation.serverProof == client.expectedServerProof else {
             throw VNCProtocolError.authenticationFailed("Mac Auth SRP: server proof did not match")
         }
@@ -172,7 +170,7 @@ public struct MacAuthenticator: Authenticator, Sendable {
     private func readSRPMessage(connection: any RFBConnection) async throws -> Data {
         let length = Int(try await readUInt32(connection: connection))
         guard length > 0, length <= Self.maxSRPMessageLength else {
-            throw VNCProtocolError.authenticationFailed("Mac Auth SRP: invalid message length \(length)")
+            throw VNCProtocolError.protocolViolation("Mac Auth SRP: invalid message length \(length)")
         }
         return try await connection.read(exactly: length)
     }

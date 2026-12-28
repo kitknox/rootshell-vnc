@@ -3,6 +3,7 @@ import BigInt
 import CryptoKit
 import RFBProtocol
 import Security
+import rootshellVNC
 @testable import RFBTransport
 
 /// Security type 36 against an in-test SRP server. The server is first pinned
@@ -25,11 +26,11 @@ final class AppleSRPAuthenticatorTests: XCTestCase {
 
     func testAuthenticatesAndDerivesSessionKey() async throws {
         let server = try TestSRPServer(password: "secret", iterations: 1000)
-        let script = ScriptedType36Server(server: server, username: "kit")
+        let script = ScriptedType36Server(server: server, username: "user1")
         let connection = ScriptedRFBConnection()
         await connection.setOnSend { script.respond(to: $0) }
 
-        let result = try await AppleSRPAuthenticator(username: "kit", password: "secret")
+        let result = try await AppleSRPAuthenticator(username: "user1", password: "secret")
             .authenticate(connection: connection)
 
         let key = try XCTUnwrap(script.sessionKey)
@@ -39,12 +40,12 @@ final class AppleSRPAuthenticatorTests: XCTestCase {
 
     func testRejectedProofIsAuthenticationFailure() async throws {
         let server = try TestSRPServer(password: "secret", iterations: 1000)
-        let script = ScriptedType36Server(server: server, username: "kit")
+        let script = ScriptedType36Server(server: server, username: "user1")
         let connection = ScriptedRFBConnection()
         await connection.setOnSend { script.respond(to: $0) }
 
         do {
-            _ = try await AppleSRPAuthenticator(username: "kit", password: "wrong")
+            _ = try await AppleSRPAuthenticator(username: "user1", password: "wrong")
                 .authenticate(connection: connection)
             XCTFail("Expected a wrong password to fail")
         } catch let error as VNCProtocolError {
@@ -54,12 +55,12 @@ final class AppleSRPAuthenticatorTests: XCTestCase {
 
     func testMismatchedServerProofFails() async throws {
         let server = try TestSRPServer(password: "secret", iterations: 1000)
-        let script = ScriptedType36Server(server: server, username: "kit", corruptM2: true)
+        let script = ScriptedType36Server(server: server, username: "user1", corruptM2: true)
         let connection = ScriptedRFBConnection()
         await connection.setOnSend { script.respond(to: $0) }
 
         do {
-            _ = try await AppleSRPAuthenticator(username: "kit", password: "secret")
+            _ = try await AppleSRPAuthenticator(username: "user1", password: "secret")
                 .authenticate(connection: connection)
             XCTFail("Expected a forged server proof to fail")
         } catch let error as VNCProtocolError {
@@ -105,7 +106,7 @@ final class AppleSRPAuthenticatorTests: XCTestCase {
         await connection.enqueueServerBytes(challenge)
         await connection.finishServerStream()
         do {
-            _ = try await AppleSRPAuthenticator(username: "kit", password: "secret")
+            _ = try await AppleSRPAuthenticator(username: "user1", password: "secret")
                 .authenticate(connection: connection)
             XCTFail("Expected the challenge to be rejected")
         } catch let error as VNCProtocolError {
@@ -211,17 +212,86 @@ final class MacAuthenticatorSRPTests: XCTestCase {
         let result = try await login(to: mac, password: "secret")
         let key = try XCTUnwrap(mac.sessionKey)
         XCTAssertEqual(result.appleSessionKey, Data(SHA256.hash(data: key).prefix(16)))
-        XCTAssertEqual(mac.account, "kit")
+        XCTAssertEqual(mac.account, "user1")
         XCTAssertTrue(mac.options?.contains("replay_detection") == true)
         XCTAssertEqual(mac.modes, [2, 2])
     }
 
-    func testWrongPasswordAndForgedServerProofFail() async throws {
-        await assertFails(
-            try ScriptedType33SRPMac(password: "other"), .authenticationFailed(MacAuthenticator.refusedSRPLogin))
+    @MainActor
+    func testRequiredSRPRefusalReachesSessionWithoutPlainRetry() async throws {
+        let mac = try ScriptedType33SRPMac(password: "other")
+        let connection = ScriptedRFBConnection()
+        let version = ProtocolVersion.apple.wireBytes()
+        await connection.enqueueServerBytes(version + Data([3, 30, 33, 36]))
+        await connection.setOnSend { sent in
+            sent == version ? nil : mac.respond(to: sent)
+        }
+        await connection.finishServerStream()
+
+        var configuration = VNCConfiguration(transportProvider: { _, _ in connection })
+        configuration.securityPolicy = .macAuthentication
+        configuration.requiresSRPForMacAuthentication = true
+        let session = VNCSession(configuration: configuration)
+        defer { session.disconnect() }
+        do {
+            try await session.connect(credentials: VNCCredentials(
+                host: "mac.invalid", password: "secret", username: "user1"))
+            XCTFail("Expected the Mac to refuse the proof")
+        } catch VNCError.authenticationFailed(let reason) {
+            XCTAssertEqual(reason, MacAuthenticator.refusedSRPLogin)
+        }
+        XCTAssertEqual(mac.modes, [2, 2])
+    }
+
+    @MainActor
+    func testRequiredType33DeclinesOtherOfferedTypes() async throws {
+        let connection = ScriptedRFBConnection()
+        let version = ProtocolVersion.apple.wireBytes()
+        await connection.enqueueServerBytes(version + Data([2, 30, 36]))
+        await connection.finishServerStream()
+
+        var configuration = VNCConfiguration(transportProvider: { _, _ in connection })
+        configuration.securityPolicy = .macAuthentication
+        configuration.requiresSRPForMacAuthentication = true
+        let session = VNCSession(configuration: configuration)
+        defer { session.disconnect() }
+        do {
+            try await session.connect(credentials: VNCCredentials(
+                host: "mac.invalid", password: "secret", username: "user1"))
+            XCTFail("Expected the session to require type 33")
+        } catch VNCError.authenticationFailed {
+            let sent = await connection.sentBytes()
+            XCTAssertEqual(sent, version, "The client must stop before selecting another type")
+        }
+    }
+
+    func testForgedServerProofFails() async throws {
         await assertFails(
             try ScriptedType33SRPMac(password: "secret", corruptM2: true),
             .authenticationFailed("Mac Auth SRP: server proof did not match"))
+    }
+
+    func testOnlyExactType33RefusalIsReportedAsRejectedLogin() throws {
+        let refusal = Data([0, 0, 0, 2, 0, 0])
+        XCTAssertNil(try AppleSRPBuffer.parseServerConfirmation(refusal))
+
+        let message = TestSRPServer.confirmationMessage(m2: Data(count: 64))
+        let confirmation = SRPWireFields.uint32(2) + SRPWireFields.uint16(message.count - 4) + message.dropFirst(4)
+        var malformed = (0..<refusal.count).map { Data(refusal.prefix($0)) }
+        malformed += [
+            Data([0, 0, 0, 1, 0, 0]), // Different step, empty section.
+            Data([0, 0, 0, 2, 0, 1]), // Missing section byte.
+            refusal + Data([0]),       // Extra byte after an empty section.
+            Data([0, 0, 0, 2, 0, 4, 0, 0, 0, 0]), // Missing proof and other fields.
+            confirmation + Data([0]), // Trailing byte outside a valid section.
+        ]
+        for body in malformed {
+            XCTAssertThrowsError(try AppleSRPBuffer.parseServerConfirmation(body)) { error in
+                guard case VNCProtocolError.protocolViolation = error else {
+                    return XCTFail("Expected a protocol violation for \(Array(body)), got \(error)")
+                }
+            }
+        }
     }
 
     /// Its ciphertext did not fit into the request, which ended the process.
@@ -237,13 +307,21 @@ final class MacAuthenticatorSRPTests: XCTestCase {
     func testHugeAnswerIsNotRead() async throws {
         await assertFails(
             try ScriptedType33SRPMac(password: "secret", challenge: Data([0xFF, 0xFF, 0xFF, 0xFF])),
-            .authenticationFailed("Mac Auth SRP: invalid message length 4294967295"))
+            .protocolViolation("Mac Auth SRP: invalid message length 4294967295"))
+    }
+
+    func testIncompleteScriptedReplyFailsAtEOF() async throws {
+        await assertFails(
+            try ScriptedType33SRPMac(password: "secret", challenge: Data([0, 0, 0, 7, 0])),
+            .connectionClosed)
     }
 
     private func login(to mac: ScriptedType33SRPMac, password: String) async throws -> AuthenticationResult {
         let connection = ScriptedRFBConnection()
         await connection.setOnSend { mac.respond(to: $0) }
-        var authenticator = MacAuthenticator(username: "kit", password: password)
+        // Replies are synchronous. An unexpected read must fail instead of waiting forever.
+        await connection.finishServerStream()
+        var authenticator = MacAuthenticator(username: "user1", password: password)
         authenticator.requiresSRP = true
         return try await authenticator.authenticate(connection: connection)
     }
@@ -296,8 +374,17 @@ private final class ScriptedType33SRPMac: @unchecked Sendable {
                 return SRPWireFields.uint32(UInt32(body.count)) + body
             }
             // u32 length, version, "RSA1", mode, u16 length, content.
+            guard sent.count >= 14 else {
+                XCTFail("Truncated type 33 request")
+                return nil
+            }
             _modes.append(sent[11])
-            let content = sent.subdata(in: 14..<14 + Int(sent[12]) << 8 + Int(sent[13]))
+            let length = (Int(sent[12]) << 8) | Int(sent[13])
+            guard sent[11] == 2, length <= sent.count - 14 else {
+                XCTFail("Expected a type 33 SRP request with a valid content length")
+                return nil
+            }
+            let content = sent.subdata(in: 14..<14 + length)
             if _modes.count == 1 {
                 guard let plain = SecKeyCreateDecryptedData(
                     privateKey, .rsaEncryptionPKCS1, content as CFData, nil) as Data? else {
@@ -322,7 +409,7 @@ private final class ScriptedType33SRPMac: @unchecked Sendable {
             _sessionKey = verified.key
             var m2 = verified.m2
             if corruptM2 { m2[m2.startIndex] ^= 0xFF }
-            return Self.reply(step: 0, TestSRPServer.confirmationMessage(m2: m2))
+            return Self.reply(step: 2, TestSRPServer.confirmationMessage(m2: m2))
         }
     }
 

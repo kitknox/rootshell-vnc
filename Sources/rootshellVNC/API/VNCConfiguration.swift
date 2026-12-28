@@ -384,9 +384,18 @@ public struct VNCConfiguration: Sendable {
     /// Valid range is 1...120; values outside this range are clamped.
     public var targetFrameRate: Int
 
-    /// Whether security type 33 logs in with SRP only, as Apple's own client
-    /// does. Off by default. There is no way back to the plain mode when SRP
-    /// fails. Read when a connection is made.
+    /// Require SRP when Mac Authentication (security type 33) is selected.
+    /// Defaults to `false`. When enabled, a failed SRP login ends the attempt
+    /// without retrying in plain mode.
+    ///
+    /// This setting leaves security type selection to ``securityPolicy``.
+    /// With `.automatic`, the session can use another type if 33 is unavailable.
+    /// To require type 33 with SRP, set both options before connecting.
+    ///
+    /// ```swift
+    /// configuration.securityPolicy = .macAuthentication
+    /// configuration.requiresSRPForMacAuthentication = true
+    /// ```
     public var requiresSRPForMacAuthentication = false
 
     /// Whether to enable protocol tracing for debugging.
