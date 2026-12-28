@@ -366,10 +366,52 @@ final class AppleMediaRTPIngressTests: XCTestCase {
             packet: packet(40),
             ssrc: 7,
             sequence: 40_000,
-            nowNanos: 1_000_000_001)
+            nowNanos: 1_000_000_000)
 
         XCTAssertEqual(resumed.packets, [packet(40)])
         XCTAssertEqual(resumed.gaps.map(\.missingPacketCount), [39_989])
+    }
+
+    func testOlderReceiptTimeAfterStartupDoesNotTurnALatePacketIntoAnOutage() {
+        var reorder = AppleMediaRTPReorderBuffer(startupHoldNanos: 8_000_000)
+        // Buffered datagrams use the replay clock. A socket batch already
+        // waiting for the actor can still carry an earlier receive time.
+        _ = reorder.insert(packet: packet(10), ssrc: 7, sequence: 10, nowNanos: 0)
+        let start = reorder.insert(packet: packet(11), ssrc: 7, sequence: 11, nowNanos: 9_000_000)
+        XCTAssertEqual(start.packets, [packet(10), packet(11)])
+
+        let late = reorder.insert(packet: packet(9), ssrc: 7, sequence: 9, nowNanos: 7_000_000)
+        XCTAssertTrue(late.gaps.isEmpty)
+        XCTAssertTrue(late.packets.isEmpty)
+        XCTAssertEqual(late.duplicateOrLatePacketCount, 1)
+        let next = reorder.insert(packet: packet(12), ssrc: 7, sequence: 12, nowNanos: 10_000_000)
+        XCTAssertEqual(next.packets, [packet(12)])
+        XCTAssertTrue(next.gaps.isEmpty)
+    }
+
+    func testFastPathPacketCannotMoveTheSilenceClockBackwards() {
+        var reorder = makeReorderBuffer()
+        _ = reorder.insert(packet: packet(10), ssrc: 7, sequence: 10, nowNanos: 2_000_000_000)
+        _ = reorder.flushExpired(nowNanos: 2_000_000_008)
+        _ = reorder.insert(packet: packet(11), ssrc: 7, sequence: 11, nowNanos: 1_999_999_990)
+        let next = reorder.insert(packet: packet(13), ssrc: 7, sequence: 13, nowNanos: 2_999_999_999)
+        XCTAssertTrue(next.gaps.isEmpty)
+        XCTAssertTrue(next.packets.isEmpty)
+        let repaired = reorder.insert(packet: packet(12), ssrc: 7, sequence: 12, nowNanos: 3_000_000_000)
+        XCTAssertEqual(repaired.packets, [packet(12), packet(13)])
+    }
+
+    func testGapRepairCannotMoveTheSilenceClockBackwards() {
+        var reorder = makeReorderBuffer()
+        _ = reorder.insert(packet: packet(10), ssrc: 7, sequence: 10, nowNanos: 0)
+        _ = reorder.flushExpired(nowNanos: 8)
+        _ = reorder.insert(packet: packet(12), ssrc: 7, sequence: 12, nowNanos: 100)
+        let repaired = reorder.insert(packet: packet(11), ssrc: 7, sequence: 11, nowNanos: 99)
+        XCTAssertEqual(repaired.packets, [packet(11), packet(12)])
+
+        let next = reorder.insert(packet: packet(14), ssrc: 7, sequence: 14, nowNanos: 1_000_000_099)
+        XCTAssertTrue(next.gaps.isEmpty)
+        XCTAssertTrue(next.packets.isEmpty)
     }
 
     func testLargeBurstBehindOneHoleDoesNotRescanPendingPackets() {

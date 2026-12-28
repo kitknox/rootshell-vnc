@@ -75,6 +75,7 @@ public actor TCPConnection: RFBConnection {
     /// so a single channel read is shared across subsequent parser requests.
     private var receiveBuffer = Data()
     private var receiveOffset = 0
+    private var bytesConsumed: UInt64 = 0
     private static let compactionThreshold = 64 * 1024
 
     /// Backstop against a desynchronized or hostile RFB stream. The largest
@@ -262,6 +263,7 @@ public actor TCPConnection: RFBConnection {
         channel = connectedChannel
         inboundHandler = handler
         inboundQueue = handler.queue
+        bytesConsumed = 0
         socksProxy = proxy
         if let proxy {
             do {
@@ -389,7 +391,17 @@ public actor TCPConnection: RFBConnection {
         }
     }
 
+    /// Capture the reader's position once, after authentication. The caller
+    /// can then sample ingress synchronously at a serialized write, including
+    /// bytes still queued here or in transit between the two actors.
+    func receiveProgress() -> (@Sendable () -> UInt64)? {
+        guard let inboundQueue else { return nil }
+        let start = bytesConsumed
+        return { inboundQueue.receivedByteCount &- start }
+    }
+
     private func consumeBuffered(_ count: Int) -> Data {
+        bytesConsumed &+= UInt64(count)
         if receiveOffset == 0 && count == receiveBuffer.count {
             let result = receiveBuffer
             receiveBuffer = Data()
@@ -816,6 +828,9 @@ private final class InboundByteQueue: @unchecked Sendable {
     private var bufferedHead = 0
     private var waiter: CheckedContinuation<Data, Error>?
     private var terminalError: Error?
+    private var received: UInt64 = 0
+
+    var receivedByteCount: UInt64 { lock.withLock { received } }
 
     func yield(_ data: Data) {
         lock.lock()
@@ -823,6 +838,7 @@ private final class InboundByteQueue: @unchecked Sendable {
             lock.unlock()
             return
         }
+        received &+= UInt64(data.count)
         if let waiter {
             self.waiter = nil
             lock.unlock()

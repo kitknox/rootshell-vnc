@@ -1427,6 +1427,10 @@ public final class VNCSession {
     private var isDisconnecting = false
     @ObservationIgnored
     private var hasEstablishedConnection = false
+    /// The active transport's refusal survives until its disconnect event,
+    /// even if the host clears the public lastError in the meantime.
+    @ObservationIgnored
+    private var pendingEncryptionRefusal: VNCProtocolError?
     /// The user logged out of a separate session on the Mac. A
     /// reconnect would log in again.
     @ObservationIgnored
@@ -1658,6 +1662,7 @@ public final class VNCSession {
         consecutiveMediaBootstrapReconnects = 0
         consecutiveMediaStreamRestarts = 0
         automaticRecoveryDeclined = false
+        pendingEncryptionRefusal = nil
         connectionState = .connecting
         guard generation == connectionGeneration else { throw CancellationError() }
         publishConnectionPhase(.connecting)
@@ -1841,7 +1846,14 @@ public final class VNCSession {
         // The user asking for a retry is the resolution the declined states
         // were waiting for.
         automaticRecoveryDeclined = false
+        pendingEncryptionRefusal = nil
         scheduleReconnect(immediate: true)
+    }
+
+    /// Shared by configuration changes, media fallback and the watchdogs.
+    /// Recheck after any suspension before retiring the active transport.
+    private var canRestartActiveSession: Bool {
+        !automaticRecoveryDeclined && connectionState.isConnected && reconnectTask == nil
     }
 
     /// Reconnect an active session using a replacement configuration while
@@ -1856,9 +1868,7 @@ public final class VNCSession {
     ///   connected, have retained credentials, and not already be reconnecting.
     @discardableResult
     public func reconnect(with configuration: VNCConfiguration) -> Bool {
-        guard connectionState.isConnected,
-              activeCredentials != nil,
-              reconnectTask == nil else { return false }
+        guard canRestartActiveSession, activeCredentials != nil else { return false }
 
         self.configuration = configuration
         intentionallyDisconnected = false
@@ -1869,7 +1879,6 @@ public final class VNCSession {
         // video profile), so the media-recovery budget starts over.
         consecutiveMediaBootstrapReconnects = 0
         consecutiveMediaStreamRestarts = 0
-        automaticRecoveryDeclined = false
 
         // Mirror the proven media-bootstrap recovery path: close the old
         // transport while the reconnect task performs ordered cleanup and
@@ -2622,6 +2631,66 @@ public final class VNCSession {
         diagnostics
     }
 
+    /// Ask the Mac to stop sending pictures in Standard mode, or to go on. The
+    /// connection stays and input still works. False if there is no connection
+    /// or the server has no way to do it. After a pause the picture is old
+    /// until ``refreshedImage(timeout:)``.
+    @discardableResult
+    public func setPictureUpdatesPaused(_ paused: Bool) async -> Bool {
+        guard let transport = transportSession, connectionState.isConnected else { return false }
+        return (try? await transport.setFramebufferUpdatesPaused(paused)) ?? false
+    }
+
+    /// Request a fresh Standard picture. The timeout covers the request write,
+    /// decoding and snapshot. On a continuously changing desktop, allow a
+    /// decoded base after two seconds of waiting for refinement. Resume first
+    /// because macOS does not refine the image during a pause.
+    public func refreshedImage(timeout: Duration) async -> CGImage? {
+        let clock = ContinuousClock()
+        let deadline = clock.now + timeout
+        guard timeout > .zero, !Task.isCancelled,
+              let transport = transportSession, connectionState.isConnected,
+              !isHighPerformanceMode else { return nil }
+
+        // A connection may suspend in send() without responding to cancellation.
+        // Finish the stream at the deadline without waiting for that write to
+        // drain. The transport still serializes it with any subsequent writes.
+        let (images, result) = AsyncStream<CGImage>.makeStream()
+        let timer = Task {
+            try await clock.sleep(until: deadline)
+            result.finish()
+        }
+        let request = Task { [weak self] in
+            defer { result.finish() }
+            let image = try? await transport.withRefreshedFramebuffer(until: deadline) { [weak self] in
+                await self?.snapshotRefreshedFramebuffer(from: transport)
+            }
+            if let image { result.yield(image) }
+        }
+        defer {
+            timer.cancel()
+            request.cancel()
+        }
+        var iterator = images.makeAsyncIterator()
+        let image = await iterator.next()
+        guard !Task.isCancelled, clock.now < deadline,
+              transportSession === transport, connectionState.isConnected else { return nil }
+        return image
+    }
+
+    private func snapshotRefreshedFramebuffer(from transport: TransportSession) async -> CGImage? {
+        guard !Task.isCancelled, transportSession === transport, let renderer,
+              connectionState.isConnected, !isHighPerformanceMode else { return nil }
+        // Sample the decoder directly while the transport holds the next batch.
+        let region = presentedFramebufferRegion
+        guard let (image, _) = await standardPipeline.pictureInPictureSnapshot(
+            renderer: renderer, after: nil),
+            !Task.isCancelled, transportSession === transport, self.renderer === renderer,
+            connectionState.isConnected, !isHighPerformanceMode,
+            presentedFramebufferRegion == region else { return nil }
+        return Self.cropped(image, to: region)
+    }
+
     /// Live traffic and decode statistics for the active connection, or nil
     /// when no transport is up. Poll while a diagnostics UI is visible; each
     /// call advances the snapshot's recent-rate window.
@@ -2768,17 +2837,15 @@ public final class VNCSession {
             // Returning the credit below requests the next incremental frame.
             // Keeping one update in flight prevents stale reference frames
             // from queueing while decode/presentation is busy.
-            let streamIsUsable = await handleFramebufferUpdate(
-                rects,
-                from: transport)
-            guard streamIsUsable else { return }
+            let outcome = await handleFramebufferUpdate(rects, from: transport)
+            guard outcome != .retired else { return }
 
             do {
                 // Applying a batch yields to the render queue. A reconnect can
                 // replace the transport while that work is in flight, so only
                 // return credit to the transport that emitted this update.
                 guard transportSession === transport else { return }
-                try await transport.finishFramebufferUpdate()
+                try await transport.finishFramebufferUpdate(decodedSuccessfully: outcome == .decoded)
             } catch is CancellationError {
                 break
             } catch {
@@ -2912,6 +2979,12 @@ public final class VNCSession {
             appleSeparateSessionEnded = true
 
         case .disconnected:
+            // A replacement transport can fail just after ServerInit, before
+            // its successful dial has finished clearing reconnectTask.
+            if pendingEncryptionRefusal != nil, let reconnectTask {
+                await reconnectTask.value
+                guard !Task.isCancelled, transportSession === transport else { return }
+            }
             handleDisconnected()
         }
     }
@@ -3257,11 +3330,15 @@ public final class VNCSession {
         return regions[index]
     }
 
+    private enum FramebufferBatchOutcome {
+        case decoded, failed, deferred, retired
+    }
+
     private func handleFramebufferUpdate(
         _ rects: [(FramebufferRect, Data)],
         from transport: TransportSession
-    ) async -> Bool {
-        guard transportSession === transport else { return false }
+    ) async -> FramebufferBatchOutcome {
+        guard transportSession === transport else { return .retired }
 
         for (rect, data) in rects {
             if isTraceEnabled {
@@ -3299,19 +3376,19 @@ public final class VNCSession {
         guard let renderer else {
             do {
                 try deferFramebufferRectsUntilGeometry(rects)
-                return true
+                return .deferred
             } catch let error as VNCProtocolError {
                 await transport.terminateFromSessionConsumer(
                     error,
                     origin: "pre-geometry-framebuffer-buffer")
-                return false
+                return .retired
             } catch {
                 let protocolError = VNCProtocolError.protocolViolation(
                     error.localizedDescription)
                 await transport.terminateFromSessionConsumer(
                     protocolError,
                     origin: "pre-geometry-framebuffer-buffer")
-                return false
+                return .retired
             }
         }
         let renderRects: [(FramebufferRect, Data)]
@@ -3338,7 +3415,7 @@ public final class VNCSession {
         guard transportSession === transport,
               framebufferPresentationGeneration == presentationGeneration,
               self.renderer === renderer else {
-            return false
+            return .retired
         }
 
         if let slowLog = outcome.slowRenderDiagnostic {
@@ -3364,7 +3441,7 @@ public final class VNCSession {
             scheduleTrailingSnapshot(interval: outcome.trailingDelayNanoseconds)
         }
         applyCursorUpdate(outcome.cursorUpdate)
-        return true
+        return outcome.issues.isEmpty ? .decoded : .failed
     }
 
     private func deferFramebufferRectsUntilGeometry(
@@ -3754,6 +3831,13 @@ public final class VNCSession {
 
     private func handleError(_ error: VNCProtocolError) {
         logger.error("Protocol error: \(error.localizedDescription)")
+        if error.isEncryptionRefusal {
+            // TCP and media teardown can suspend before .disconnected.
+            // Stop watchdogs and quality fallback from replacing this dial.
+            pendingEncryptionRefusal = error
+            automaticRecoveryDeclined = true
+            if connectionState.isConnected { connectionState = .disconnecting }
+        }
         lastError = error
         diagnostics.lastError = error
     }
@@ -3762,6 +3846,8 @@ public final class VNCSession {
         logger.info("Disconnected")
         let separateSessionEnded = appleSeparateSessionEnded
         appleSeparateSessionEnded = false
+        let refusal = pendingEncryptionRefusal
+        pendingEncryptionRefusal = nil
         cleanupTransport(clearCredentials: intentionallyDisconnected)
 
         // A manual configuration restart or media-bootstrap recovery already
@@ -3769,6 +3855,12 @@ public final class VNCSession {
         // host apps interpret as an intentional close) or enqueue a duplicate
         // reconnect when the retired transport reports its shutdown.
         if reconnectTask != nil { return }
+
+        // A refusal is a failure even when automatic recovery is disabled.
+        if !intentionallyDisconnected, let refusal {
+            connectionState = .failed(refusal.localizedDescription)
+            return
+        }
 
         guard !intentionallyDisconnected,
               hasEstablishedConnection,
@@ -4335,9 +4427,7 @@ public final class VNCSession {
     /// escalation to a reconnect still happens if the new generation fails
     /// too. `consecutiveMediaStreamRestarts` bounds the loop.
     private func requestMediaStreamRestart(reason: String) -> Bool {
-        guard connectionState.isConnected,
-              reconnectTask == nil,
-              isHighPerformanceMode,
+        guard canRestartActiveSession, isHighPerformanceMode,
               let transport = transportSession else { return false }
         guard consecutiveMediaStreamRestarts
                 < Self.maximumConsecutiveMediaStreamRestarts else { return false }
@@ -4383,12 +4473,11 @@ public final class VNCSession {
             bundle: .module))
     }
 
-    private func forceMediaBootstrapReconnect(
+    func forceMediaBootstrapReconnect(
         reason: String,
         retryTilesPerFrame: UInt64? = nil
     ) {
-        guard connectionState.isConnected,
-              reconnectTask == nil,
+        guard canRestartActiveSession,
               activeCredentials != nil,
               configuration.reconnectionPolicy.isEnabled,
               configuration.reconnectionPolicy.maximumAttempts > 0 else {
@@ -4433,9 +4522,7 @@ public final class VNCSession {
         retryTilesPerFrame: UInt64?,
         transport: TransportSession?
     ) {
-        guard transportSession === transport,
-              connectionState.isConnected,
-              reconnectTask == nil else { return }
+        guard canRestartActiveSession, transportSession === transport else { return }
         consecutiveMediaBootstrapReconnects += 1
         if let retryTilesPerFrame {
             appleMediaTilesPerFrameOverride = retryTilesPerFrame
@@ -4521,7 +4608,7 @@ public final class VNCSession {
     /// in the low-bandwidth one, which falls back to Standard only while no
     /// video decodes. Returns whether a reconnect started.
     @discardableResult
-    private func stepDownHighPerformance(reason: String) -> Bool {
+    func stepDownHighPerformance(reason: String) -> Bool {
         guard configuration.videoQualityMode == .adaptive else { return false }
         guard configuration.highPerformanceBandwidth == .constrained else {
             var constrained = configuration
@@ -4598,6 +4685,8 @@ public final class VNCSession {
             preferredEncodings: configuration.effectiveEncodings,
             preferFullQualityVideo: configuration.videoQualityMode == .fullQuality,
             targetFrameRate: configuration.targetFrameRate,
+            requiresSRPForMacAuthentication: configuration.requiresSRPForMacAuthentication,
+            autoUpdateIntervalMilliseconds: Int32(clamping: configuration.standardUpdateIntervalMilliseconds),
             displayCount: configuration.displayCount,
             requestsVirtualDisplays:
                 configuration.displaySizingMode == .matchClient,
@@ -4692,7 +4781,8 @@ public final class VNCSession {
         freeLeadingAttempt: Bool = false,
         cause: String? = nil
     ) {
-        guard reconnectTask == nil, let credentials = activeCredentials else { return }
+        guard !automaticRecoveryDeclined, reconnectTask == nil,
+              let credentials = activeCredentials else { return }
         let policy = configuration.reconnectionPolicy
         let maximumAttempts = max(policy.maximumAttempts, minimumAttempts)
         guard maximumAttempts > 0 else {
@@ -4715,7 +4805,8 @@ public final class VNCSession {
             }
 
             for attempt in firstAttempt...maximumAttempts {
-                guard !Task.isCancelled, !self.intentionallyDisconnected else { return }
+                guard !Task.isCancelled, !self.intentionallyDisconnected,
+                      !self.automaticRecoveryDeclined else { return }
                 let isUncountedAttempt = attempt == 0
                 let delay = isUncountedAttempt || (immediate && attempt == 1)
                     ? 0
@@ -4747,12 +4838,12 @@ public final class VNCSession {
                             for: .nanoseconds(Int64(nanoseconds)))
                     }
                     try Task.checkCancellation()
+                    guard !self.automaticRecoveryDeclined else { return }
                     self.cleanupTransport(clearCredentials: false)
                     try await self.establishTransport(credentials: credentials, generation: generation)
-                    guard self.connectionGeneration == generation else { return }
-                    // A connection that came back is not a declined one,
-                    // whatever gave up before it.
-                    self.automaticRecoveryDeclined = false
+                    // A refusal can already have arrived on the new transport.
+                    guard self.connectionGeneration == generation,
+                          !self.automaticRecoveryDeclined else { return }
                     self.logger.info("Reconnected successfully")
                     return
                 } catch is CancellationError {
@@ -4802,7 +4893,8 @@ public final class VNCSession {
         case .connectionClosed, .timeout, .ioError, .protocolViolation,
              .unexpectedMessage:
             return true
-        case .authenticationFailed, .unsupportedVersion, .unsupportedEncoding:
+        case .authenticationFailed, .unsupportedVersion, .unsupportedEncoding,
+             .encryptionRefused:
             return false
         }
     }
@@ -6085,6 +6177,8 @@ public final class VNCSession {
             return .connectionFailed(String(localized: "Connection timed out", bundle: .module))
         case .ioError(let detail):
             return .connectionFailed(detail)
+        case .encryptionRefused:
+            return .connectionFailed(error.localizedDescription)
         case .unsupportedVersion:
             return .unsupportedFeature(String(localized: "Server protocol version not supported", bundle: .module))
         case .unsupportedEncoding(let id):

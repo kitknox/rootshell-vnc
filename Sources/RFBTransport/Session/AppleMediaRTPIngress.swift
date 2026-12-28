@@ -522,6 +522,8 @@ struct AppleMediaRTPReorderBuffer {
     private struct StreamState {
         var firstSequence: UInt16
         var startupDeadlineNanos: UInt64
+        // A queued socket batch can predate packets replayed at startup.
+        // Only the latest accepted arrival starts the silence interval.
         var lastAcceptedArrivalNanos: UInt64
         var interruptionPending = false
         var started = false
@@ -639,7 +641,7 @@ struct AppleMediaRTPReorderBuffer {
            sequence == next,
            state.pending.isEmpty {
             state.interruptionPending = false
-            state.lastAcceptedArrivalNanos = nowNanos
+            state.lastAcceptedArrivalNanos = max(state.lastAcceptedArrivalNanos, nowNanos)
             state.nextSequence = next &+ 1
             state.gapDeadlineNanos = nil
             state.nextNACKDeadlineNanos = nil
@@ -663,8 +665,8 @@ struct AppleMediaRTPReorderBuffer {
         var interruptionGapPacketCount: Int?
         if state.started, let next = state.nextSequence {
             let forward = sequence &- next
-            let followedLongSilence = nowNanos &- state.lastAcceptedArrivalNanos
-                >= discontinuitySilenceNanos
+            let followedLongSilence = nowNanos >= state.lastAcceptedArrivalNanos
+                && nowNanos - state.lastAcceptedArrivalNanos >= discontinuitySilenceNanos
             if forward != 0 && (state.interruptionPending || followedLongSilence) {
                 // After app suspension or a genuine media outage, more than
                 // half of the 16-bit sequence space can pass. That is a known
@@ -688,7 +690,7 @@ struct AppleMediaRTPReorderBuffer {
         }
 
         state.interruptionPending = false
-        state.lastAcceptedArrivalNanos = nowNanos
+        state.lastAcceptedArrivalNanos = max(state.lastAcceptedArrivalNanos, nowNanos)
         state.pending[sequence] = BufferedPacket(
             data: packet,
             arrivalNanos: nowNanos,

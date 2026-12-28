@@ -489,8 +489,9 @@ final class StandardFramebufferPipeline: @unchecked Sendable {
         // Return transport credit immediately on decode completion so TCP
         // reads of subsequent refinement bands overlap with presentation.
         if isCurrent {
+            let decodedSuccessfully = result.issues.isEmpty
             Task {
-                try? await transport.finishDirectFramebufferUpdate()
+                try? await transport.finishDirectFramebufferUpdate(decodedSuccessfully: decodedSuccessfully)
             }
         }
         guard isCurrent else { return }
