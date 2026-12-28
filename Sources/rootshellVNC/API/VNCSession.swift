@@ -1388,6 +1388,10 @@ public final class VNCSession {
     private var intentionallyDisconnected = false
     @ObservationIgnored
     private var hasEstablishedConnection = false
+    /// The active transport's refusal survives until its disconnect event,
+    /// even if the host clears the public lastError in the meantime.
+    @ObservationIgnored
+    private var pendingEncryptionRefusal: VNCProtocolError?
     /// The user logged out of a separate session on the Mac. A
     /// reconnect would log in again.
     @ObservationIgnored
@@ -1617,6 +1621,7 @@ public final class VNCSession {
         consecutiveMediaBootstrapReconnects = 0
         consecutiveMediaStreamRestarts = 0
         automaticRecoveryDeclined = false
+        pendingEncryptionRefusal = nil
         highPerformanceFallbackReason = nil
         connectionState = .connecting
         connectionPhaseDescription = String(localized: "Opening connection…", bundle: .module)
@@ -1796,7 +1801,14 @@ public final class VNCSession {
         // The user asking for a retry is the resolution the declined states
         // were waiting for.
         automaticRecoveryDeclined = false
+        pendingEncryptionRefusal = nil
         scheduleReconnect(immediate: true)
+    }
+
+    /// Shared by configuration changes, media fallback and the watchdogs.
+    /// Recheck after any suspension before retiring the active transport.
+    private var canRestartActiveSession: Bool {
+        !automaticRecoveryDeclined && connectionState.isConnected && reconnectTask == nil
     }
 
     /// Reconnect an active session using a replacement configuration while
@@ -1811,9 +1823,7 @@ public final class VNCSession {
     ///   connected, have retained credentials, and not already be reconnecting.
     @discardableResult
     public func reconnect(with configuration: VNCConfiguration) -> Bool {
-        guard connectionState.isConnected,
-              activeCredentials != nil,
-              reconnectTask == nil else { return false }
+        guard canRestartActiveSession, activeCredentials != nil else { return false }
 
         self.configuration = configuration
         intentionallyDisconnected = false
@@ -1824,7 +1834,6 @@ public final class VNCSession {
         // video profile), so the media-recovery budget starts over.
         consecutiveMediaBootstrapReconnects = 0
         consecutiveMediaStreamRestarts = 0
-        automaticRecoveryDeclined = false
 
         // Mirror the proven media-bootstrap recovery path: close the old
         // transport while the reconnect task performs ordered cleanup and
@@ -2883,6 +2892,12 @@ public final class VNCSession {
             appleSeparateSessionEnded = true
 
         case .disconnected:
+            // A replacement transport can fail just after ServerInit, before
+            // its successful dial has finished clearing reconnectTask.
+            if pendingEncryptionRefusal != nil, let reconnectTask {
+                await reconnectTask.value
+                guard !Task.isCancelled, transportSession === transport else { return }
+            }
             handleDisconnected()
         }
     }
@@ -3716,6 +3731,13 @@ public final class VNCSession {
 
     private func handleError(_ error: VNCProtocolError) {
         logger.error("Protocol error: \(error.localizedDescription)")
+        if error.isEncryptionRefusal {
+            // TCP and media teardown can suspend before .disconnected.
+            // Stop watchdogs and quality fallback from replacing this dial.
+            pendingEncryptionRefusal = error
+            automaticRecoveryDeclined = true
+            if connectionState.isConnected { connectionState = .disconnecting }
+        }
         lastError = error
         diagnostics.lastError = error
     }
@@ -3724,6 +3746,8 @@ public final class VNCSession {
         logger.info("Disconnected")
         let separateSessionEnded = appleSeparateSessionEnded
         appleSeparateSessionEnded = false
+        let refusal = pendingEncryptionRefusal
+        pendingEncryptionRefusal = nil
         cleanupTransport(clearCredentials: intentionallyDisconnected)
 
         // A manual configuration restart or media-bootstrap recovery already
@@ -3731,6 +3755,12 @@ public final class VNCSession {
         // host apps interpret as an intentional close) or enqueue a duplicate
         // reconnect when the retired transport reports its shutdown.
         if reconnectTask != nil { return }
+
+        // A refusal is a failure even when automatic recovery is disabled.
+        if !intentionallyDisconnected, let refusal {
+            connectionState = .failed(refusal.localizedDescription)
+            return
+        }
 
         guard !intentionallyDisconnected,
               hasEstablishedConnection,
@@ -4301,9 +4331,7 @@ public final class VNCSession {
     /// escalation to a reconnect still happens if the new generation fails
     /// too. `consecutiveMediaStreamRestarts` bounds the loop.
     private func requestMediaStreamRestart(reason: String) -> Bool {
-        guard connectionState.isConnected,
-              reconnectTask == nil,
-              isHighPerformanceMode,
+        guard canRestartActiveSession, isHighPerformanceMode,
               let transport = transportSession else { return false }
         guard consecutiveMediaStreamRestarts
                 < Self.maximumConsecutiveMediaStreamRestarts else { return false }
@@ -4348,12 +4376,11 @@ public final class VNCSession {
             bundle: .module))
     }
 
-    private func forceMediaBootstrapReconnect(
+    func forceMediaBootstrapReconnect(
         reason: String,
         retryTilesPerFrame: UInt64? = nil
     ) {
-        guard connectionState.isConnected,
-              reconnectTask == nil,
+        guard canRestartActiveSession,
               activeCredentials != nil,
               configuration.reconnectionPolicy.isEnabled,
               configuration.reconnectionPolicy.maximumAttempts > 0 else {
@@ -4398,9 +4425,7 @@ public final class VNCSession {
         retryTilesPerFrame: UInt64?,
         transport: TransportSession?
     ) {
-        guard transportSession === transport,
-              connectionState.isConnected,
-              reconnectTask == nil else { return }
+        guard canRestartActiveSession, transportSession === transport else { return }
         consecutiveMediaBootstrapReconnects += 1
         if let retryTilesPerFrame {
             appleMediaTilesPerFrameOverride = retryTilesPerFrame
@@ -4486,7 +4511,7 @@ public final class VNCSession {
     /// in the low-bandwidth one, which falls back to Standard only while no
     /// video decodes. Returns whether a reconnect started.
     @discardableResult
-    private func stepDownHighPerformance(reason: String) -> Bool {
+    func stepDownHighPerformance(reason: String) -> Bool {
         guard configuration.videoQualityMode == .adaptive else { return false }
         guard configuration.highPerformanceBandwidth == .constrained else {
             var constrained = configuration
@@ -4620,7 +4645,8 @@ public final class VNCSession {
         freeLeadingAttempt: Bool = false,
         cause: String? = nil
     ) {
-        guard reconnectTask == nil, let credentials = activeCredentials else { return }
+        guard !automaticRecoveryDeclined, reconnectTask == nil,
+              let credentials = activeCredentials else { return }
         let policy = configuration.reconnectionPolicy
         let maximumAttempts = max(policy.maximumAttempts, minimumAttempts)
         guard maximumAttempts > 0 else {
@@ -4639,7 +4665,8 @@ public final class VNCSession {
             defer { self.reconnectTask = nil }
 
             for attempt in firstAttempt...maximumAttempts {
-                guard !Task.isCancelled, !self.intentionallyDisconnected else { return }
+                guard !Task.isCancelled, !self.intentionallyDisconnected,
+                      !self.automaticRecoveryDeclined else { return }
                 let isUncountedAttempt = attempt == 0
                 let delay = isUncountedAttempt || (immediate && attempt == 1)
                     ? 0
@@ -4671,11 +4698,11 @@ public final class VNCSession {
                             for: .nanoseconds(Int64(nanoseconds)))
                     }
                     try Task.checkCancellation()
+                    guard !self.automaticRecoveryDeclined else { return }
                     self.cleanupTransport(clearCredentials: false)
                     try await self.establishTransport(credentials: credentials)
-                    // A connection that came back is not a declined one,
-                    // whatever gave up before it.
-                    self.automaticRecoveryDeclined = false
+                    // A refusal can already have arrived on the new transport.
+                    guard !self.automaticRecoveryDeclined else { return }
                     self.logger.info("Reconnected successfully")
                     return
                 } catch is CancellationError {
@@ -4719,7 +4746,8 @@ public final class VNCSession {
         case .connectionClosed, .timeout, .ioError, .protocolViolation,
              .unexpectedMessage:
             return true
-        case .authenticationFailed, .unsupportedVersion, .unsupportedEncoding:
+        case .authenticationFailed, .unsupportedVersion, .unsupportedEncoding,
+             .encryptionRefused:
             return false
         }
     }
@@ -5998,6 +6026,8 @@ public final class VNCSession {
             return .connectionFailed(String(localized: "Connection timed out", bundle: .module))
         case .ioError(let detail):
             return .connectionFailed(detail)
+        case .encryptionRefused:
+            return .connectionFailed(error.localizedDescription)
         case .unsupportedVersion:
             return .unsupportedFeature(String(localized: "Server protocol version not supported", bundle: .module))
         case .unsupportedEncoding(let id):

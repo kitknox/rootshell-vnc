@@ -7,8 +7,13 @@ public struct AuthenticationResult: Sendable, Equatable {
     /// control stream when the server enables it.
     public let appleSessionKey: Data?
 
-    public init(appleSessionKey: Data? = nil) {
+    /// Whole AES blocks that the login sent encrypted under `appleSessionKey`.
+    /// Empty for a login that sends none, such as SRP.
+    public let sentKeyBlocks: Data
+
+    public init(appleSessionKey: Data? = nil, sentKeyBlocks: Data = Data()) {
         self.appleSessionKey = appleSessionKey
+        self.sentKeyBlocks = sentKeyBlocks
     }
 }
 

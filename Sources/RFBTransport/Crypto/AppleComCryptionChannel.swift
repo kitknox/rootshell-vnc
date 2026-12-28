@@ -31,6 +31,10 @@ final class AppleComCryptionChannel: @unchecked Sendable {
     private let encryptor: CCCryptorRef
     private let lock = NSLock()
     private var hasMatchedPacketID = false
+    /// First block of the first framed record sent. Both directions start from
+    /// the same key, IV and packet ID, so without a check that record sent back
+    /// would pass for one of the server's.
+    private var firstSentBlock: Data?
 
     init(key: Data, iv: Data? = nil) throws {
         guard key.count == kCCKeySizeAES128 else {
@@ -105,8 +109,12 @@ final class AppleComCryptionChannel: @unchecked Sendable {
             repeat {
                 let chunk = UnsafeRawBufferPointer(rebasing: raw[position..<min(
                     position + Self.maxPayloadPerRecord, raw.count)])
+                let start = output.count
                 try appendRecord(chunk, packetID: packetID, reservedGapBytes: 0,
                                  framed: true, to: &output)
+                if firstSentBlock == nil {
+                    firstSentBlock = Data(output.dropFirst(start + 2).prefix(Self.block))
+                }
                 packetID &+= 1
                 position += chunk.count
             } while position < raw.count
@@ -218,6 +226,13 @@ final class AppleComCryptionChannel: @unchecked Sendable {
         let count = encrypted.count
         guard count >= 2 * block, count % block == 0 else {
             throw VNCProtocolError.ioError("Apple ComCryption record length is not block-aligned: \(count)")
+        }
+        // Standard reads framed batches and High Performance supplies one
+        // record at a time. Check both before advancing the decryption state.
+        if !hasMatchedPacketID, let firstSentBlock,
+           encrypted.prefix(block).elementsEqual(firstSentBlock) {
+            throw VNCProtocolError.encryptionRefused(
+                "the server sent this viewer's own encrypted data back")
         }
         let start = output.count
         // Plaintext = 2-byte length ‖ output[start ..< start + count - 2].

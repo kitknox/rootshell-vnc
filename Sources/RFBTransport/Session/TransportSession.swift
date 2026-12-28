@@ -660,6 +660,8 @@ public actor TransportSession {
     private var emittedAppleMediaControlDiagnostics = 0
     private var latestAppleMediaControlDiagnostic: String?
     private var appleSessionKey: Data?
+    /// What this viewer sent under `appleSessionKey`, never a key of the Mac's.
+    private var appleSentKeyBlocks = AppleSentKeyBlocks()
     private var appleEncryptedControlChannel: AESCBCChannel?
     private var appleMediaComCryptionChannel: AppleComCryptionChannel?
     private var applePreviousMediaComCryptionChannel: AppleComCryptionChannel?
@@ -1165,6 +1167,7 @@ public actor TransportSession {
         encryptedWriteFailure = nil
         disconnectRequested = false
         announcesStandardStreamEncryption = false
+        appleSentKeyBlocks = AppleSentKeyBlocks()
         unacknowledgedUpdates = 0
         unacknowledgedUpdateBytesQueue.removeAll(keepingCapacity: true)
         unacknowledgedUpdateBytes = 0
@@ -1305,9 +1308,16 @@ public actor TransportSession {
     private func keyMessage(downFlag: Bool, keysym: UInt32) -> Data {
         if let cipher = cachedAppleInputCipher(),
            let message = cipher.keyMessage(down: downFlag, keysym: keysym) {
+            recordEncryptedInput(message, key: cipher.key)
             return message
         }
         return ClientMessage.keyEvent(downFlag: downFlag, key: keysym).serialize()
+    }
+
+    /// Remember the block of a 0x10 message that is under the session key.
+    private func recordEncryptedInput(_ message: Data, key: Data) {
+        guard key == appleSessionKey else { return }
+        appleSentKeyBlocks.record(message.dropFirst(2))
     }
 
     /// Send a run of key/pointer events as one socket write. The queue-side
@@ -1357,6 +1367,7 @@ public actor TransportSession {
             if let message = cipher.mouseMessage(
                 buttons: wireButtonMask, x: x, y: y,
                 timeDeltaMicroseconds: UInt32(clamping: delta)) {
+                recordEncryptedInput(message, key: cipher.key)
                 return message
             }
         }
@@ -2290,7 +2301,6 @@ public actor TransportSession {
         _ error: VNCProtocolError,
         origin: String
     ) async {
-        continuation?.yield(.error(error))
         await terminateUnexpectedConnection(error, origin: origin)
     }
 
@@ -2523,6 +2533,7 @@ public actor TransportSession {
 
         let authResult = try await authenticator.authenticate(connection: tcp)
         appleSessionKey = authResult.appleSessionKey
+        appleSentKeyBlocks.record(authResult.sentKeyBlocks)
         log.info("Authentication completed for \(securityType)")
     }
 
@@ -2833,13 +2844,11 @@ public actor TransportSession {
                 break
             } catch let error as VNCProtocolError {
                 log.error("Read loop error: \(error.localizedDescription)")
-                continuation?.yield(.error(error))
                 await terminateUnexpectedConnection(error)
                 break
             } catch {
                 log.error("Read loop error: \(error.localizedDescription)")
                 let protocolError = VNCProtocolError.ioError(error.localizedDescription)
-                continuation?.yield(.error(protocolError))
                 await terminateUnexpectedConnection(protocolError)
                 break
             }
@@ -2861,7 +2870,6 @@ public actor TransportSession {
             guard !isDisconnecting, !terminalDisconnectHandled else { return }
         }
         log.error("TCP state reported connection loss: \(error.localizedDescription)")
-        continuation?.yield(.error(error))
         await terminateUnexpectedConnection(error, origin: "tcp-state")
     }
 
@@ -3136,9 +3144,6 @@ public actor TransportSession {
                 let failure = (error as? VNCProtocolError) ?? .ioError(error.localizedDescription)
                 encryptedWriteFailure = failure
                 log.error("Encrypted write failed; ending the session: \(failure.localizedDescription)")
-                // Published here: a local close never reaches the TCP state
-                // callback, and the read loop may be parked on credit.
-                continuation?.yield(.error(failure))
                 await terminateUnexpectedConnection(failure, origin: "encrypted-write")
             }
             throw error
@@ -3204,6 +3209,9 @@ public actor TransportSession {
         terminalDisconnectHandled = true
         fullRefresh = nil
         streamScaleTimeout?.cancel()
+        // Only the task that starts teardown publishes the cause. Closing TCP
+        // can fail a pending read or write before we emit .disconnected.
+        continuation?.yield(.error(error))
         finishVirtualDisplayRelease(confirmed: false)
         abandonStreamKeyNegotiation(throwing: error)
         await logDisconnectSummary(error, origin: origin)
@@ -4296,17 +4304,21 @@ public actor TransportSession {
     }
 
     /// The Mac answers each SetEncryption with a 0x44f update carrying the
-    /// stream key; it takes effect when that update ends.
+    /// stream key; it takes effect when that update ends. The first key counts
+    /// only in the update that settles the negotiation, a later one only
+    /// inside the encrypted stream: anybody in between can add another.
     private func noteStandardStreamKey(_ payload: Data) throws {
-        guard let wrapped = wrappedAppleComCryptionKey(payload),
-              let sessionKey = appleSessionKey else {
+        guard let streamKey = try unwrappedAppleStreamKey(payload) else {
             log.warning("Ignoring a Standard 0x44f update that carries no stream key")
             return
         }
-        let unwrap = try AESCBCChannel(sendKey: sessionKey, recvKey: sessionKey)
-        pendingStandardStreamKey = (
-            try unwrap.decryptECBBlock(wrapped.key),
-            try unwrap.decryptECBBlock(wrapped.iv))
+        guard deferredServerInit != nil || standardStreamChannel != nil else {
+            // The answer to a display release confirms it and nothing else.
+            if virtualDisplayReleaseRequested { return }
+            throw VNCProtocolError.encryptionRefused(
+                "the server sent an encryption key that was not asked for")
+        }
+        pendingStandardStreamKey = streamKey
     }
 
     private func executeAction(_ action: ConnectionAction) async throws {
@@ -6104,6 +6116,8 @@ public actor TransportSession {
                 if appleMediaComCryptionChannel != nil {
                     do {
                         record = try decryptAppleMediaComCryptionRecord(encryptedRecord)
+                    } catch let error as VNCProtocolError where error.isEncryptionRefusal {
+                        throw error
                     } catch {
                         if encryptedRecord.count >= 1024 {
                             decryptError = "Apple ComCryption: \(error.localizedDescription)"
@@ -6119,6 +6133,8 @@ public actor TransportSession {
                 } else if let channel = appleEncryptedControlChannel {
                     do {
                         plaintext = try channel.decrypt(encryptedRecord)
+                    } catch let error as VNCProtocolError where error.isEncryptionRefusal {
+                        throw error
                     } catch {
                         decryptError = error.localizedDescription
                         continue
@@ -6518,6 +6534,7 @@ public actor TransportSession {
             finishVirtualDisplayRelease(confirmed: true)
             return
         }
+        try refuseUnrequestedAppleMedia()
         guard !appleMediaInUse else { return }
         var offerReader = MessageReader(data: offerData)
         let offer = try AppleMediaStreamOffer(reader: &offerReader)
@@ -6543,6 +6560,15 @@ public actor TransportSession {
         publishAppleMediaStreamOffer(offer)
         let actions = stateMachine.handle(event: .receivedMediaStreamOffer(offer))
         try await executeActions(actions)
+    }
+
+    /// A Standard session asks for no media stream, only for the release of a
+    /// virtual display. Taking an offer would bring in another key, and
+    /// pictures from outside the encrypted stream.
+    private func refuseUnrequestedAppleMedia() throws {
+        guard !requestAppleMediaStream else { return }
+        throw VNCProtocolError.encryptionRefused(
+            "the server started a media stream that was not asked for")
     }
 
     private func drainAppleDecryptedServerCutText() throws -> Bool {
@@ -6612,16 +6638,29 @@ public actor TransportSession {
         return (encryptedKey, encryptedIV)
     }
 
+    /// The stream key and IV of a 0x44f payload, or nil when it carries none.
+    /// Every key from the server passes here. Nothing authenticates the
+    /// payload, so this ends the session for a block that this viewer
+    /// encrypted itself, and for one block in both places.
+    private func unwrappedAppleStreamKey(_ payload: Data) throws -> (key: Data, iv: Data)? {
+        guard let wrapped = wrappedAppleComCryptionKey(payload) else { return nil }
+        guard let sessionKey = appleSessionKey else {
+            throw VNCProtocolError.protocolViolation("Apple session key is unavailable")
+        }
+        guard wrapped.key != wrapped.iv,
+              !appleSentKeyBlocks.mayContain(wrapped.key),
+              !appleSentKeyBlocks.mayContain(wrapped.iv) else {
+            throw VNCProtocolError.encryptionRefused(
+                "the server sent an encryption key that somebody else can know")
+        }
+        let unwrap = try AESCBCChannel(sendKey: sessionKey, recvKey: sessionKey)
+        return (try unwrap.decryptECBBlock(wrapped.key), try unwrap.decryptECBBlock(wrapped.iv))
+    }
+
     private func configureAppleMediaComCryptionIfPresent(_ payload: Data) throws {
-        guard let wrapped = wrappedAppleComCryptionKey(payload) else { return }
+        guard let (key, iv) = try unwrappedAppleStreamKey(payload) else { return }
 
         try ensureAppleEncryptedControlChannel()
-        guard let channel = appleEncryptedControlChannel else {
-            throw VNCProtocolError.protocolViolation(
-                "Apple encrypted channel is unavailable")
-        }
-        let key = try channel.decryptECBBlock(wrapped.key)
-        let iv = try channel.decryptECBBlock(wrapped.iv)
         applePreviousMediaComCryptionChannel = appleMediaComCryptionChannel
         applePreviousMediaServerPacketID = appleMediaServerPacketID
         appleMediaComCryptionChannel = try AppleComCryptionChannel(key: key, iv: iv)
@@ -6656,6 +6695,8 @@ public actor TransportSession {
                     expectedPacketID: applePreviousMediaServerPacketID)
                 applePreviousMediaServerPacketID = record.packetID &+ 1
                 return record
+            } catch let error as VNCProtocolError where error.isEncryptionRefusal {
+                throw error
             } catch {
                 // Old-channel records are contiguous. Its first authentication
                 // failure is the generation boundary; discard the now-advanced
@@ -7343,7 +7384,7 @@ public actor TransportSession {
     /// is the recovery of last resort when the initial bootstrap was damaged
     /// on a server that never re-sends an IDR for FIR.
     public func restartAppleMediaStream() async {
-        guard sentAppleMediaStreamConfiguration else { return }
+        guard !terminalDisconnectHandled, sentAppleMediaStreamConfiguration else { return }
         do {
             // Must go through the payload dispatcher, not the raw channel.
             // Once the media stream is accepted the control channel carries
@@ -7608,6 +7649,7 @@ public actor TransportSession {
             finishVirtualDisplayRelease(confirmed: true)
             return true
         }
+        try refuseUnrequestedAppleMedia()
 
         // A Mac with an active High Performance viewer replies with this
         // short, portless encoding-1010 record before the ordinary offers.
