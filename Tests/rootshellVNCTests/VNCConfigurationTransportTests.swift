@@ -639,10 +639,10 @@ final class VNCConfigurationTransportTests: XCTestCase {
             port: 5900,
             password: ""))
 
-        let published = await waitUntil {
-            session.negotiatedContentEncryption == VNCContentEncryption.none
-        }
-        XCTAssertTrue(published)
+        // Handshake details can be published before the connected observer runs.
+        let connected = await waitUntil { session.connectionState.isConnected }
+        XCTAssertTrue(connected)
+        XCTAssertEqual(session.negotiatedContentEncryption, VNCContentEncryption.none)
         XCTAssertEqual(encryptionAtConnected, VNCContentEncryption.none)
 
         session.removeConnectionStateObserver(observerID)
