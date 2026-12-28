@@ -2577,6 +2577,66 @@ public final class VNCSession {
         diagnostics
     }
 
+    /// Ask the Mac to stop sending pictures in Standard mode, or to go on. The
+    /// connection stays and input still works. False if there is no connection
+    /// or the server has no way to do it. After a pause the picture is old
+    /// until ``refreshedImage(timeout:)``.
+    @discardableResult
+    public func setPictureUpdatesPaused(_ paused: Bool) async -> Bool {
+        guard let transport = transportSession, connectionState.isConnected else { return false }
+        return (try? await transport.setFramebufferUpdatesPaused(paused)) ?? false
+    }
+
+    /// Request a fresh Standard picture. The timeout covers the request write,
+    /// decoding and snapshot. On a continuously changing desktop, allow a
+    /// decoded base after two seconds of waiting for refinement. Resume first
+    /// because macOS does not refine the image during a pause.
+    public func refreshedImage(timeout: Duration) async -> CGImage? {
+        let clock = ContinuousClock()
+        let deadline = clock.now + timeout
+        guard timeout > .zero, !Task.isCancelled,
+              let transport = transportSession, connectionState.isConnected,
+              !isHighPerformanceMode else { return nil }
+
+        // A connection may suspend in send() without responding to cancellation.
+        // Finish the stream at the deadline without waiting for that write to
+        // drain. The transport still serializes it with any subsequent writes.
+        let (images, result) = AsyncStream<CGImage>.makeStream()
+        let timer = Task {
+            try await clock.sleep(until: deadline)
+            result.finish()
+        }
+        let request = Task { [weak self] in
+            defer { result.finish() }
+            let image = try? await transport.withRefreshedFramebuffer(until: deadline) { [weak self] in
+                await self?.snapshotRefreshedFramebuffer(from: transport)
+            }
+            if let image { result.yield(image) }
+        }
+        defer {
+            timer.cancel()
+            request.cancel()
+        }
+        var iterator = images.makeAsyncIterator()
+        let image = await iterator.next()
+        guard !Task.isCancelled, clock.now < deadline,
+              transportSession === transport, connectionState.isConnected else { return nil }
+        return image
+    }
+
+    private func snapshotRefreshedFramebuffer(from transport: TransportSession) async -> CGImage? {
+        guard !Task.isCancelled, transportSession === transport, let renderer,
+              connectionState.isConnected, !isHighPerformanceMode else { return nil }
+        // Sample the decoder directly while the transport holds the next batch.
+        let region = presentedFramebufferRegion
+        guard let (image, _) = await standardPipeline.pictureInPictureSnapshot(
+            renderer: renderer, after: nil),
+            !Task.isCancelled, transportSession === transport, self.renderer === renderer,
+            connectionState.isConnected, !isHighPerformanceMode,
+            presentedFramebufferRegion == region else { return nil }
+        return Self.cropped(image, to: region)
+    }
+
     /// Live traffic and decode statistics for the active connection, or nil
     /// when no transport is up. Poll while a diagnostics UI is visible; each
     /// call advances the snapshot's recent-rate window.
@@ -2682,17 +2742,15 @@ public final class VNCSession {
             // Returning the credit below requests the next incremental frame.
             // Keeping one update in flight prevents stale reference frames
             // from queueing while decode/presentation is busy.
-            let streamIsUsable = await handleFramebufferUpdate(
-                rects,
-                from: transport)
-            guard streamIsUsable else { return }
+            let outcome = await handleFramebufferUpdate(rects, from: transport)
+            guard outcome != .retired else { return }
 
             do {
                 // Applying a batch yields to the render queue. A reconnect can
                 // replace the transport while that work is in flight, so only
                 // return credit to the transport that emitted this update.
                 guard transportSession === transport else { return }
-                try await transport.finishFramebufferUpdate()
+                try await transport.finishFramebufferUpdate(decodedSuccessfully: outcome == .decoded)
             } catch is CancellationError {
                 break
             } catch {
@@ -3157,11 +3215,15 @@ public final class VNCSession {
         return regions[index]
     }
 
+    private enum FramebufferBatchOutcome {
+        case decoded, failed, deferred, retired
+    }
+
     private func handleFramebufferUpdate(
         _ rects: [(FramebufferRect, Data)],
         from transport: TransportSession
-    ) async -> Bool {
-        guard transportSession === transport else { return false }
+    ) async -> FramebufferBatchOutcome {
+        guard transportSession === transport else { return .retired }
 
         for (rect, data) in rects {
             if isTraceEnabled {
@@ -3199,19 +3261,19 @@ public final class VNCSession {
         guard let renderer else {
             do {
                 try deferFramebufferRectsUntilGeometry(rects)
-                return true
+                return .deferred
             } catch let error as VNCProtocolError {
                 await transport.terminateFromSessionConsumer(
                     error,
                     origin: "pre-geometry-framebuffer-buffer")
-                return false
+                return .retired
             } catch {
                 let protocolError = VNCProtocolError.protocolViolation(
                     error.localizedDescription)
                 await transport.terminateFromSessionConsumer(
                     protocolError,
                     origin: "pre-geometry-framebuffer-buffer")
-                return false
+                return .retired
             }
         }
         let renderRects: [(FramebufferRect, Data)]
@@ -3238,7 +3300,7 @@ public final class VNCSession {
         guard transportSession === transport,
               framebufferPresentationGeneration == presentationGeneration,
               self.renderer === renderer else {
-            return false
+            return .retired
         }
 
         if let slowLog = outcome.slowRenderDiagnostic {
@@ -3264,7 +3326,7 @@ public final class VNCSession {
             scheduleTrailingSnapshot(interval: outcome.trailingDelayNanoseconds)
         }
         applyCursorUpdate(outcome.cursorUpdate)
-        return true
+        return outcome.issues.isEmpty ? .decoded : .failed
     }
 
     private func deferFramebufferRectsUntilGeometry(
@@ -4493,6 +4555,7 @@ public final class VNCSession {
             preferFullQualityVideo: configuration.videoQualityMode == .fullQuality,
             targetFrameRate: configuration.targetFrameRate,
             requiresSRPForMacAuthentication: configuration.requiresSRPForMacAuthentication,
+            autoUpdateIntervalMilliseconds: Int32(clamping: configuration.standardUpdateIntervalMilliseconds),
             displayCount: configuration.displayCount,
             requestsVirtualDisplays:
                 configuration.displaySizingMode == .matchClient,
