@@ -2179,7 +2179,6 @@ public actor TransportSession {
         _ error: VNCProtocolError,
         origin: String
     ) async {
-        continuation?.yield(.error(error))
         await terminateUnexpectedConnection(error, origin: origin)
     }
 
@@ -2716,13 +2715,11 @@ public actor TransportSession {
                 break
             } catch let error as VNCProtocolError {
                 log.error("Read loop error: \(error.localizedDescription)")
-                continuation?.yield(.error(error))
                 await terminateUnexpectedConnection(error)
                 break
             } catch {
                 log.error("Read loop error: \(error.localizedDescription)")
                 let protocolError = VNCProtocolError.ioError(error.localizedDescription)
-                continuation?.yield(.error(protocolError))
                 await terminateUnexpectedConnection(protocolError)
                 break
             }
@@ -2744,7 +2741,6 @@ public actor TransportSession {
             guard !isDisconnecting, !terminalDisconnectHandled else { return }
         }
         log.error("TCP state reported connection loss: \(error.localizedDescription)")
-        continuation?.yield(.error(error))
         await terminateUnexpectedConnection(error, origin: "tcp-state")
     }
 
@@ -3006,9 +3002,6 @@ public actor TransportSession {
                 let failure = (error as? VNCProtocolError) ?? .ioError(error.localizedDescription)
                 encryptedWriteFailure = failure
                 log.error("Encrypted write failed; ending the session: \(failure.localizedDescription)")
-                // Published here: a local close never reaches the TCP state
-                // callback, and the read loop may be parked on credit.
-                continuation?.yield(.error(failure))
                 await terminateUnexpectedConnection(failure, origin: "encrypted-write")
             }
             throw error
@@ -3073,6 +3066,9 @@ public actor TransportSession {
         guard !isDisconnecting, !terminalDisconnectHandled else { return }
         terminalDisconnectHandled = true
         streamScaleTimeout?.cancel()
+        // Only the task that starts teardown publishes the cause. Closing TCP
+        // can fail a pending read or write before we emit .disconnected.
+        continuation?.yield(.error(error))
         finishVirtualDisplayRelease(confirmed: false)
         abandonStreamKeyNegotiation(throwing: error)
         await logDisconnectSummary(error, origin: origin)
@@ -6525,6 +6521,8 @@ public actor TransportSession {
                     expectedPacketID: applePreviousMediaServerPacketID)
                 applePreviousMediaServerPacketID = record.packetID &+ 1
                 return record
+            } catch let error as VNCProtocolError where error.isEncryptionRefusal {
+                throw error
             } catch {
                 // Old-channel records are contiguous. Its first authentication
                 // failure is the generation boundary; discard the now-advanced
@@ -7212,7 +7210,7 @@ public actor TransportSession {
     /// is the recovery of last resort when the initial bootstrap was damaged
     /// on a server that never re-sends an IDR for FIR.
     public func restartAppleMediaStream() async {
-        guard sentAppleMediaStreamConfiguration else { return }
+        guard !terminalDisconnectHandled, sentAppleMediaStreamConfiguration else { return }
         do {
             // Must go through the payload dispatcher, not the raw channel.
             // Once the media stream is accepted the control channel carries

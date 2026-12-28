@@ -150,11 +150,6 @@ final class AppleComCryptionChannel: @unchecked Sendable {
                 guard raw.count - position - 2 >= length else { break }
                 let record = UnsafeRawBufferPointer(
                     rebasing: raw[position + 2..<position + 2 + length])
-                if !hasMatchedPacketID, let firstSentBlock,
-                   record.prefix(Self.block).elementsEqual(firstSentBlock) {
-                    throw VNCProtocolError.encryptionRefused(
-                        "the server sent this viewer's own encrypted data back")
-                }
                 let (packetID, _) = try decryptRecord(
                     record, expectedPacketID: expectedPacketID,
                     appendingPayloadTo: &output, capturePrefix: false)
@@ -231,6 +226,13 @@ final class AppleComCryptionChannel: @unchecked Sendable {
         let count = encrypted.count
         guard count >= 2 * block, count % block == 0 else {
             throw VNCProtocolError.ioError("Apple ComCryption record length is not block-aligned: \(count)")
+        }
+        // Standard reads framed batches and High Performance supplies one
+        // record at a time. Check both before advancing the decryption state.
+        if !hasMatchedPacketID, let firstSentBlock,
+           encrypted.prefix(block).elementsEqual(firstSentBlock) {
+            throw VNCProtocolError.encryptionRefused(
+                "the server sent this viewer's own encrypted data back")
         }
         let start = output.count
         // Plaintext = 2-byte length ‖ output[start ..< start + count - 2].

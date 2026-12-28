@@ -14,7 +14,7 @@ actor ScriptedRFBConnection: RFBConnection {
 
     private var serverBytes = Data()
     private var readOffset = 0
-    private var serverStreamFinished = false
+    private var serverStreamEnd: VNCProtocolError?
     private var closed = false
     private var sent = Data()
     private var disconnectHandler: (@Sendable (VNCProtocolError) -> Void)?
@@ -23,6 +23,7 @@ actor ScriptedRFBConnection: RFBConnection {
     private var failsNextSend = false
     private var heldSendWaiters: [CheckedContinuation<Void, Never>] = []
     private var onSend: (@Sendable (Data) -> Data?)?
+    private var onClose: (@Sendable () async -> Void)?
     private var tlsUpgradeEndpoint: (String, UInt16)?
     private var totalBytesRead = 0
     private var tlsUpgradeReadCount: Int?
@@ -35,10 +36,9 @@ actor ScriptedRFBConnection: RFBConnection {
         resumeReadWaiters()
     }
 
-    /// Mark the server stream as ended: reads that cannot be satisfied from
-    /// the remaining buffered bytes throw `.connectionClosed`.
-    func finishServerStream() {
-        serverStreamFinished = true
+    /// Fail reads once the remaining buffered bytes have been consumed.
+    func finishServerStream(throwing error: VNCProtocolError = .connectionClosed) {
+        serverStreamEnd = error
         resumeReadWaiters()
     }
 
@@ -46,6 +46,11 @@ actor ScriptedRFBConnection: RFBConnection {
     /// enqueued as the server's reply.
     func setOnSend(_ responder: (@Sendable (Data) -> Data?)?) {
         onSend = responder
+    }
+
+    /// Run once after closing the byte stream, before close() returns.
+    func setOnClose(_ action: @escaping @Sendable () async -> Void) {
+        onClose = action
     }
 
     /// Everything the client has sent, concatenated in order.
@@ -75,6 +80,10 @@ actor ScriptedRFBConnection: RFBConnection {
         heldSendWaiters.count
     }
 
+    var hasPendingRead: Bool {
+        !readWaiters.isEmpty
+    }
+
     func upgradedTLSEndpoint() -> (String, UInt16)? {
         tlsUpgradeEndpoint
     }
@@ -100,7 +109,7 @@ actor ScriptedRFBConnection: RFBConnection {
         while true {
             if closed { throw VNCProtocolError.connectionClosed }
             if availableByteCount >= count { return consume(count) }
-            if serverStreamFinished { throw VNCProtocolError.connectionClosed }
+            if let serverStreamEnd { throw serverStreamEnd }
             await waitForMoreBytes()
         }
     }
@@ -111,7 +120,7 @@ actor ScriptedRFBConnection: RFBConnection {
             if availableByteCount > 0 {
                 return consume(min(availableByteCount, maxCount))
             }
-            if serverStreamFinished { throw VNCProtocolError.connectionClosed }
+            if let serverStreamEnd { throw serverStreamEnd }
             await waitForMoreBytes()
         }
     }
@@ -131,9 +140,12 @@ actor ScriptedRFBConnection: RFBConnection {
         }
     }
 
-    func close() {
+    func close() async {
         closed = true
         resumeReadWaiters()
+        let action = onClose
+        onClose = nil
+        await action?()
     }
 
     func setDisconnectHandler(
