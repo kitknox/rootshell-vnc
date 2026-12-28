@@ -31,6 +31,9 @@ public struct MacAuthenticator: Authenticator, Sendable {
     private let password: String
     private let log = VNCLogger(category: "MacAuth")
 
+    static let refusedSRPLogin = "Incorrect user name or password, or the Mac has no SRP data for this account "
+        + "(setting its password again on the Mac may create it)"
+
     /// The capabilities string advertised in the DH exchange.
     private static let capabilitiesString =
         "mda=SHA-512,replay_detection,conf+int=ChaCha20-Poly1305,kdf=SALTED-SHA512-PBKDF2"
@@ -44,10 +47,22 @@ public struct MacAuthenticator: Authenticator, Sendable {
     /// If false, MacAuthenticator will prepend it to the first message.
     public var securityTypeAlreadySent = false
 
+    /// Log in with SRP only, as Apple's own client does. The password is not
+    /// sent, and the server has to prove that it knows the account's verifier.
+    public var requiresSRP = false
+
+    /// Longest message of the SRP exchange; a 4096-bit challenge has 1165 bytes.
+    private static let maxSRPMessageLength = 0x8000
+    /// What the fixed 650-byte request leaves for the RSA block.
+    private static let maxRequestCiphertext = 640
+
     public func authenticate(connection: any RFBConnection) async throws -> AuthenticationResult {
         log.info("Starting Mac Authentication (Type 33)")
 
         let rsaKey = try await requestRSAKey(connection: connection)
+        if requiresSRP {
+            return try await authenticateSRPMode(connection: connection, rsaKey: rsaKey)
+        }
         if ProcessInfo.processInfo.environment["ROOTSHELL_VNC_TYPE33_DH"] == "1" {
             return try await authenticateDHMode(connection: connection, rsaKey: rsaKey)
         }
@@ -110,11 +125,9 @@ public struct MacAuthenticator: Authenticator, Sendable {
         try await sendLengthPrefixed(connection: connection, data: requestBody)
         log.info("Sent Type 33 SRP authentication request (\(requestBody.count) bytes)")
 
-        let challengeLength = try await readUInt32(connection: connection)
-        let challengeBody = try await connection.read(exactly: Int(challengeLength))
-        guard challengeLength > 6 else {
-            throw VNCProtocolError.authenticationFailed(
-                "Mac Auth SRP: server rejected initial request (\(challengeBody.map { String(format: "%02x", $0) }.joined(separator: " ")))")
+        let challengeBody = try await readSRPMessage(connection: connection)
+        guard challengeBody.count > 6 else {
+            throw VNCProtocolError.authenticationFailed("Mac Auth SRP: server rejected initial request")
         }
 
         let challenge = try AppleSRPBuffer.parseServerChallenge(challengeBody)
@@ -140,14 +153,10 @@ public struct MacAuthenticator: Authenticator, Sendable {
         try await sendLengthPrefixed(connection: connection, data: evidenceBody)
         log.info("Sent Type 33 SRP client proof (\(evidenceBody.count) bytes)")
 
-        let confirmationLength = try await readUInt32(connection: connection)
-        let confirmationBody = try await connection.read(exactly: Int(confirmationLength))
-        guard confirmationLength > 6 else {
-            throw VNCProtocolError.authenticationFailed(
-                "Mac Auth SRP: server rejected client proof "
-                    + "(\(confirmationBody.map { String(format: "%02x", $0) }.joined(separator: " ")))")
+        let confirmationBody = try await readSRPMessage(connection: connection)
+        guard let confirmation = try AppleSRPBuffer.parseServerConfirmation(confirmationBody) else {
+            throw VNCProtocolError.authenticationFailed(Self.refusedSRPLogin)
         }
-        let confirmation = try AppleSRPBuffer.parseServerConfirmation(confirmationBody)
         guard confirmation.serverProof == client.expectedServerProof else {
             throw VNCProtocolError.authenticationFailed("Mac Auth SRP: server proof did not match")
         }
@@ -156,6 +165,14 @@ public struct MacAuthenticator: Authenticator, Sendable {
             "Type 33 SRP authenticated; serverIV=\(confirmation.serverIV.count) bytes, "
                 + "maxBufferSize=\(confirmation.maxBufferSize)")
         return AuthenticationResult(appleSessionKey: AppleSRPClient.rfbSessionKey(from: client.sessionKey))
+    }
+
+    private func readSRPMessage(connection: any RFBConnection) async throws -> Data {
+        let length = Int(try await readUInt32(connection: connection))
+        guard length > 0, length <= Self.maxSRPMessageLength else {
+            throw VNCProtocolError.protocolViolation("Mac Auth SRP: invalid message length \(length)")
+        }
+        return try await connection.read(exactly: length)
     }
 
     // MARK: - Phase 1: RSA Key Exchange
@@ -272,10 +289,7 @@ public struct MacAuthenticator: Authenticator, Sendable {
     }
 
     private func buildSRPAuthenticationBody(rsaKey: RSAPublicKey) throws -> Data {
-        let srpRequest = try AppleSRPBuffer.clientInitialRequest(
-            username: username,
-            options: Self.capabilitiesString
-        )
+        let srpRequest = try AppleSRPBuffer.securityType33Request(username: username)
         let encryptedBlock = try rsaEncryptPKCS1(rsaKey: rsaKey, plaintext: srpRequest)
 
         var authBody = Data(count: 650)
@@ -334,7 +348,11 @@ public struct MacAuthenticator: Authenticator, Sendable {
             let desc = encError?.takeRetainedValue().localizedDescription ?? "unknown"
             throw VNCProtocolError.ioError("RSA PKCS1v15 encryption failed: \(desc)")
         }
-        return encryptedBlockRef as Data
+        let encryptedBlock = encryptedBlockRef as Data
+        guard encryptedBlock.count <= Self.maxRequestCiphertext else {
+            throw VNCProtocolError.authenticationFailed("Mac Auth: the server's RSA key is too large")
+        }
+        return encryptedBlock
     }
 
     // MARK: - Phase 2: DH Key Exchange
@@ -552,112 +570,13 @@ public struct MacAuthenticator: Authenticator, Sendable {
         return Data(outBuffer[0..<outLength])
     }
 
-    /// PBKDF2 with HMAC-SHA512, using raw key bytes (not a password string).
-    private func pbkdf2HMACSHA512(
-        key: Data,
-        salt: Data,
-        iterations: UInt32,
-        keyLength: Int
-    ) throws -> Data {
-        try AppleSRPClient.pbkdf2HMACSHA512(
-            key: key, salt: salt, iterations: iterations, keyLength: keyLength)
-    }
-
     private func computeSRPResponse(challenge: AppleSRPServerChallenge) throws -> AppleSRPClient.Response {
-        let N = BigUInt(challenge.prime)
-        let g = BigUInt(challenge.generator)
-        let B = BigUInt(challenge.serverPublicKey)
-
         try AppleSRPClient.validate(challenge)
-
-        let iterations = UInt32(challenge.iterations)
-        let xCandidates = try srpXCandidates(salt: challenge.salt, iterations: iterations)
-        var selected = xCandidates.first { $0.name == "Apple ScreenSharing SRP KDF (empty username)" }
-        if let selectedIndexString = ProcessInfo.processInfo.environment["ROOTSHELL_VNC_TYPE33_SRP_KDF_INDEX"],
-           let selectedIndex = Int(selectedIndexString),
-           xCandidates.indices.contains(selectedIndex) {
-            selected = xCandidates[selectedIndex]
-        }
-
-        guard let selected else {
-            throw VNCProtocolError.authenticationFailed("Mac Auth SRP: no KDF variant selected")
-        }
-        log.debug("Mac Auth SRP selected KDF variant: \(selected.name)")
-
-        if ProcessInfo.processInfo.environment["ROOTSHELL_VNC_TYPE33_SRP_VERIFY_B_AS_VERIFIER"] == "1" {
-            for candidate in xCandidates {
-                if g.power(candidate.value, modulus: N) == B {
-                    log.debug("Mac Auth SRP B matched verifier-style candidate: \(candidate.name)")
-                    break
-                }
-            }
-        }
-
-        let proofUsername: Data
-        if ProcessInfo.processInfo.environment["ROOTSHELL_VNC_TYPE33_SRP_PROOF_USERNAME"] == "1" {
-            proofUsername = Data(username.utf8)
-        } else {
-            // This mechanism defines the SRP proof with an empty username.
-            proofUsername = Data()
-        }
         return try AppleSRPClient.respond(
             challenge: challenge,
-            x: selected.value,
-            privateKey: AppleSRPClient.randomPrivateKey(),
-            proofUsername: proofUsername)
-    }
-
-    private func srpXCandidates(
-        salt: Data,
-        iterations: UInt32
-    ) throws -> [(name: String, value: BigUInt)] {
-        let passwordBytes = Data(password.utf8)
-        let usernameBytes = Data(username.utf8)
-        var candidates: [(String, Data)] = []
-
-        let userColonPassword = usernameBytes + Data([0x3A]) + passwordBytes
-        let colonPassword = Data([0x3A]) + passwordBytes
-        let stockUserHash = sha512(userColonPassword)
-        let stockNoUserHash = sha512(colonPassword)
-        // This SRP profile first derives a 128-byte password with
-        // PBKDF2-HMAC-SHA512, then uses it as the SRP password input.
-        let appleSRPPassword = try pbkdf2HMACSHA512(
-            key: passwordBytes, salt: salt, iterations: iterations, keyLength: 128)
-        let saltedPassword64 = try pbkdf2HMACSHA512(
-            key: passwordBytes, salt: salt, iterations: iterations, keyLength: 64)
-        let saltedUserPassword64 = try pbkdf2HMACSHA512(
-            key: userColonPassword, salt: salt, iterations: iterations, keyLength: 64)
-        let saltedNoUserPassword64 = try pbkdf2HMACSHA512(
-            key: colonPassword, salt: salt, iterations: iterations, keyLength: 64)
-
-        candidates.append(("Apple ScreenSharing SRP KDF", sha512(
-            salt + sha512(usernameBytes + Data([0x3A]) + appleSRPPassword))))
-        candidates.append(("Apple ScreenSharing SRP KDF (empty username)", sha512(
-            salt + sha512(Data([0x3A]) + appleSRPPassword))))
-        candidates.append(("pbkdf2(password)", saltedPassword64))
-        candidates.append(("pbkdf2(password,128)", appleSRPPassword))
-        candidates.append(("pbkdf2(username:password)", saltedUserPassword64))
-        candidates.append(("pbkdf2(:password)", saltedNoUserPassword64))
-        candidates.append(("pbkdf2(H(username:password))", try pbkdf2HMACSHA512(
-            key: stockUserHash, salt: salt, iterations: iterations, keyLength: 64)))
-        candidates.append(("pbkdf2(H(:password))", try pbkdf2HMACSHA512(
-            key: stockNoUserHash, salt: salt, iterations: iterations, keyLength: 64)))
-        candidates.append(("H(salt || H(username:password))", sha512(salt + stockUserHash)))
-        candidates.append(("H(salt || H(:password))", sha512(salt + stockNoUserHash)))
-        candidates.append(("H(salt || pbkdf2(password))", sha512(salt + saltedPassword64)))
-        candidates.append(("H(salt || pbkdf2(password,128))", sha512(salt + appleSRPPassword)))
-        candidates.append(("H(salt || H(:pbkdf2(password)))", sha512(
-            salt + sha512(Data([0x3A]) + saltedPassword64))))
-        candidates.append(("H(salt || H(:pbkdf2(password,128)))", sha512(
-            salt + sha512(Data([0x3A]) + appleSRPPassword))))
-        candidates.append(("H(salt || H(username:pbkdf2(password)))", sha512(
-            salt + sha512(usernameBytes + Data([0x3A]) + saltedPassword64))))
-        candidates.append(("H(salt || H(username:pbkdf2(password,128)))", sha512(
-            salt + sha512(usernameBytes + Data([0x3A]) + appleSRPPassword))))
-        candidates.append(("H(salt || pbkdf2(username:password))", sha512(salt + saltedUserPassword64)))
-        candidates.append(("H(salt || pbkdf2(:password))", sha512(salt + saltedNoUserPassword64)))
-
-        return candidates.map { name, bytes in (name, BigUInt(bytes)) }
+            x: AppleSRPClient.passwordExponent(
+                password: password, salt: challenge.salt, iterations: challenge.iterations),
+            privateKey: AppleSRPClient.randomPrivateKey())
     }
 
     private func sha512(_ data: Data) -> Data {
