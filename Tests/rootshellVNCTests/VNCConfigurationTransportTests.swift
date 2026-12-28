@@ -75,12 +75,35 @@ private final class LockedLoginVisionAnalysis: @unchecked Sendable {
     }
 }
 
+/// Hold one provider or close operation across a disconnect, without sleeps.
+@MainActor
+private final class ConnectionGate {
+    private var continuation: CheckedContinuation<Void, Never>?
+    private var released = false
+    var isWaiting: Bool { continuation != nil }
+
+    func wait() async {
+        guard !released else { return }
+        await withCheckedContinuation { continuation = $0 }
+    }
+
+    func release() {
+        released = true
+        continuation?.resume()
+        continuation = nil
+    }
+}
+
 /// Successful in-memory RFB 3.8 connection used to exercise session-level
 /// reconnects without exposing or persisting credentials in the test.
 private actor SuccessfulRFBConnection: RFBConnection {
     private var serverBytes: Data
     private var readOffset = 0
-    private var closed = false
+    private(set) var closed = false
+    private(set) var dialed = false
+    private var closeGate: ConnectionGate?
+    private var firstReadGate: ConnectionGate?
+    private var displayRequestGate: ConnectionGate?
     private var readWaiters: [CheckedContinuation<Void, Never>] = []
     private var shouldPauseClipboardUpload = false
     private var pausedClipboardUpload: CheckedContinuation<Void, Never>?
@@ -124,10 +147,29 @@ private actor SuccessfulRFBConnection: RFBConnection {
     }
 
     func connect() async throws {
+        dialed = true
         if closed { throw VNCProtocolError.connectionClosed }
     }
 
+    func pauseHandshake(firstRead: ConnectionGate, displayRequest: ConnectionGate? = nil) {
+        firstReadGate = firstRead
+        displayRequestGate = displayRequest
+    }
+
+    func withholdServerGreeting() {
+        serverBytes.removeAll()
+    }
+
+    var hasPendingRead: Bool { !readWaiters.isEmpty }
+
     func read(exactly count: Int) async throws -> Data {
+        if let gate = firstReadGate {
+            firstReadGate = nil
+            await gate.wait()
+            // A live tunnel can ignore cancellation. A transport that has
+            // already shut down reports cancellation after its close event.
+            if closed { try Task.checkCancellation() }
+        }
         while true {
             if closed { throw VNCProtocolError.connectionClosed }
             if serverBytes.count - readOffset >= count {
@@ -148,6 +190,11 @@ private actor SuccessfulRFBConnection: RFBConnection {
 
     func send(_ data: Data) async throws {
         if closed { throw VNCProtocolError.connectionClosed }
+        if data.first == AppleServerCapabilities.displayConfigurationCommand,
+           let gate = displayRequestGate {
+            displayRequestGate = nil
+            await gate.wait()
+        }
         if data.first == 6, shouldPauseClipboardUpload {
             await withCheckedContinuation { pausedClipboardUpload = $0 }
         }
@@ -164,7 +211,12 @@ private actor SuccessfulRFBConnection: RFBConnection {
         }
     }
 
-    func close() {
+    func pauseClose(at gate: ConnectionGate) {
+        closeGate = gate
+    }
+
+    func close() async {
+        await closeGate?.wait()
         closed = true
         let waiters = readWaiters
         readWaiters = []
@@ -1340,65 +1392,445 @@ final class VNCConfigurationTransportTests: XCTestCase {
     }
 
     @MainActor
+    func testDisconnectFromInitialStateOrPhaseObserverCancelsBeforeDial() async throws {
+        let recorder = SuccessfulProviderRecorder()
+        let session = VNCSession(configuration: VNCConfiguration(
+            videoQualityMode: .standard,
+            transportProvider: { recorder.makeConnection(host: $0, port: $1) }))
+        defer { session.disconnect() }
+        // Observe .connecting from both .idle and the previous .disconnected.
+        enum Point: CaseIterable { case idle, disconnected, phase }
+        for point in Point.allCases {
+            XCTAssertEqual(session.connectionState, point == .idle ? .idle : .disconnected)
+            withObservationTracking {
+                if point == .phase {
+                    _ = session.connectionPhaseDescription
+                } else {
+                    _ = session.connectionState
+                }
+            } onChange: { [weak session] in
+                MainActor.assumeIsolated { session?.disconnect() }
+            }
+            do {
+                try await session.connect(credentials: VNCCredentials(host: "initial.invalid", password: ""))
+                XCTFail("Expected cancellation at \(point)")
+            } catch is CancellationError {}
+            XCTAssertEqual(session.connectionState, .disconnected, "\(point)")
+            XCTAssertNil(session.connectionPhaseDescription, "\(point)")
+            XCTAssertNil(session.connectingHostLabel, "\(point)")
+            XCTAssertNil(session.activeTransport, "\(point)")
+            XCTAssertTrue(recorder.recorded.isEmpty, "\(point)")
+        }
+    }
+
+    @MainActor
+    func testDisconnectWhileWaitingForRetirementSkipsProvider() async throws {
+        let recorder = SuccessfulProviderRecorder()
+        let session = VNCSession(configuration: VNCConfiguration(
+            videoQualityMode: .standard,
+            transportProvider: { recorder.makeConnection(host: $0, port: $1) }))
+        let gate = ConnectionGate()
+        defer { gate.release(); session.disconnect() }
+        let credentials = VNCCredentials(host: "retire.invalid", password: "")
+        try await session.connect(credentials: credentials)
+        let connected = await waitUntil { session.connectionState.isConnected }
+        XCTAssertTrue(connected)
+        let first = try XCTUnwrap(recorder.createdConnections.first)
+        await first.pauseClose(at: gate)
+        session.disconnect()
+        let closing = await waitUntil { gate.isWaiting }
+        XCTAssertTrue(closing)
+        let dial = Task { try await session.connect(credentials: credentials) }
+        let started = await waitUntil { session.connectionState == .connecting }
+        XCTAssertTrue(started)
+        session.disconnect()
+        gate.release()
+        do {
+            try await dial.value
+            XCTFail("Expected cancellation while waiting for the previous transport")
+        } catch is CancellationError {}
+        XCTAssertEqual(recorder.recorded.count, 1)
+        XCTAssertEqual(session.connectionState, .disconnected)
+        XCTAssertNil(session.activeTransport)
+        XCTAssertNil(session.connectingHostLabel)
+    }
+
+    @MainActor
+    func testCancellingDialWhileProviderIsSuspendedClosesConnectionWithoutFailure() async {
+        let gate = ConnectionGate()
+        let connection = SuccessfulRFBConnection(name: "cancelled")
+        let session = VNCSession(configuration: VNCConfiguration(
+            videoQualityMode: .standard,
+            transportProvider: { _, _ in
+                await gate.wait()
+                return connection
+            }))
+        var states: [VNCConnectionState] = []
+        _ = session.addConnectionStateObserver { states.append($0) }
+        let dial = Task {
+            try await session.connect(credentials: VNCCredentials(host: "cancel.invalid", password: ""))
+        }
+        let waiting = await waitUntil { gate.isWaiting }
+        XCTAssertTrue(waiting)
+        dial.cancel()
+        gate.release()
+        do {
+            try await dial.value
+            XCTFail("Expected the cancelled dial to throw")
+        } catch {
+            XCTAssertTrue(error is CancellationError, "Unexpected error: \(error)")
+        }
+        let closed = await connection.closed
+        let dialed = await connection.dialed
+        XCTAssertTrue(closed)
+        XCTAssertFalse(dialed)
+        XCTAssertEqual(states, [.connecting, .disconnecting, .disconnected])
+        XCTAssertEqual(session.connectionState, .disconnected)
+        XCTAssertNil(session.activeTransport)
+        XCTAssertNil(session.connectingHostLabel)
+        XCTAssertNil(session.connectionPhaseDescription)
+        XCTAssertNil(session.lastError)
+    }
+
+    @MainActor
+    func testCancellingStalledHandshakeClosesTransportAndUnblocksRead() async throws {
+        let connection = SuccessfulRFBConnection(name: "silent")
+        await connection.withholdServerGreeting()
+        let session = VNCSession(configuration: VNCConfiguration(
+            videoQualityMode: .standard, transportProvider: { _, _ in connection }))
+        defer { session.disconnect() }
+        var states: [VNCConnectionState] = []
+        _ = session.addConnectionStateObserver { states.append($0) }
+        var finished = false
+        let dial = Task {
+            defer { finished = true }
+            try await session.connect(credentials: VNCCredentials(host: "silent.invalid", password: ""))
+        }
+        let reading = await waitUntil { await connection.hasPendingRead }
+        XCTAssertTrue(reading)
+        // No server bytes or gate release. Only closing the transport wakes
+        // the checked continuation, just as it does for a stalled TCP read.
+        dial.cancel()
+        guard await waitUntil(condition: { finished }) else {
+            return XCTFail("Cancelling the dial left the handshake read suspended")
+        }
+        do {
+            try await dial.value
+            XCTFail("The cancelled handshake succeeded")
+        } catch is CancellationError {}
+        let closed = await connection.closed
+        XCTAssertTrue(closed)
+        XCTAssertEqual(states, [.connecting, .disconnecting, .disconnected])
+        XCTAssertNil(session.activeTransport)
+        XCTAssertNil(session.connectingHostLabel)
+        XCTAssertNil(session.connectionPhaseDescription)
+        XCTAssertNil(session.lastError)
+    }
+
+    @MainActor
+    func testCancelledHandshakeCannotPublishBufferedServerInit() async throws {
+        let firstRead = ConnectionGate()
+        let displayRequest = ConnectionGate()
+        let connection = SuccessfulRFBConnection(
+            name: "cancelled", version: .apple,
+            appleCommands: [AppleServerCapabilities.displayConfigurationCommand])
+        await connection.pauseHandshake(firstRead: firstRead, displayRequest: displayRequest)
+        let session = VNCSession(configuration: VNCConfiguration(
+            videoQualityMode: .standard, displaySizingMode: .matchClient,
+            transportProvider: { _, _ in connection }))
+        defer { firstRead.release(); displayRequest.release(); session.disconnect() }
+        session.updateRemoteDisplaySize(viewSize: CGSize(width: 800, height: 600), displayScale: 1)
+        var states: [VNCConnectionState] = []
+        _ = session.addConnectionStateObserver { states.append($0) }
+        let dial = Task {
+            try await session.connect(credentials: VNCCredentials(host: "handshake.invalid", password: ""))
+        }
+        let reading = await waitUntil { firstRead.isWaiting }
+        XCTAssertTrue(reading)
+        let transport = try XCTUnwrap(session.activeTransport)
+        await transport.setVirtualDisplayReleaseTiming(timeout: .milliseconds(20), wakeSettle: .zero)
+        firstRead.release()
+        // The transport emits ServerInit before this final Standard display
+        // write. Cancel here so ServerInit is already buffered at cancellation.
+        let writing = await waitUntil { displayRequest.isWaiting }
+        XCTAssertTrue(writing)
+        XCTAssertEqual(session.serverName, "")
+        dial.cancel()
+        displayRequest.release()
+        do {
+            try await dial.value
+            XCTFail("The cancelled handshake succeeded")
+        } catch is CancellationError {}
+        XCTAssertEqual(states, [.connecting, .disconnecting, .disconnected])
+        XCTAssertNil(session.activeTransport)
+        XCTAssertNil(session.connectingHostLabel)
+        XCTAssertNil(session.connectionPhaseDescription)
+    }
+
+    @MainActor
+    func testCancelledHandshakeClearsCredentialsAfterTransportDisconnectEvent() async throws {
+        let firstRead = ConnectionGate()
+        let connection = SuccessfulRFBConnection(name: "cancelled")
+        await connection.pauseHandshake(firstRead: firstRead)
+        let session = VNCSession(configuration: VNCConfiguration(
+            videoQualityMode: .standard, transportProvider: { _, _ in connection }))
+        defer { firstRead.release() }
+        let dial = Task {
+            try await session.connect(credentials: VNCCredentials(host: "event-first.invalid", password: ""))
+        }
+        let reading = await waitUntil { firstRead.isWaiting }
+        XCTAssertTrue(reading)
+        let transport = try XCTUnwrap(session.activeTransport)
+        // Deliver the disconnect first so the cancellation handler cannot
+        // win the race and clean up the credentials before this event.
+        await transport.disconnect()
+        let ended = await waitUntil { session.connectionState == .disconnected && session.activeTransport == nil }
+        XCTAssertTrue(ended)
+        dial.cancel()
+        firstRead.release()
+        do {
+            try await dial.value
+            XCTFail("The cancelled handshake succeeded")
+        } catch is CancellationError {}
+        XCTAssertNil(session.connectingHostLabel)
+        XCTAssertNil(session.connectionPhaseDescription)
+        XCTAssertEqual(session.connectionState, .disconnected)
+    }
+
+    @MainActor
+    func testLateProviderResultCannotReplaceOrFailNewConnection() async throws {
+        for throwOnResume in [false, true] {
+            let gate = ConnectionGate()
+            let old = SuccessfulRFBConnection(name: "old")
+            let replacement = SuccessfulRFBConnection(name: "replacement")
+            let session = VNCSession(configuration: VNCConfiguration(
+                videoQualityMode: .standard,
+                transportProvider: { host, _ in
+                    if host == "replacement.invalid" { return replacement }
+                    await gate.wait()
+                    if throwOnResume { throw VNCProtocolError.connectionClosed }
+                    return old
+                }))
+            defer { gate.release(); session.disconnect() }
+            let dial = Task {
+                try await session.connect(credentials: VNCCredentials(host: "old.invalid", password: ""))
+            }
+            let waiting = await waitUntil { gate.isWaiting }
+            XCTAssertTrue(waiting)
+            session.disconnect()
+            try await session.connect(credentials: VNCCredentials(host: "replacement.invalid", password: ""))
+            let connected = await waitUntil { session.connectionState.isConnected }
+            XCTAssertTrue(connected)
+            let transport = try XCTUnwrap(session.activeTransport)
+            gate.release()
+            do {
+                try await dial.value
+                XCTFail("Expected cancellation of the retired dial")
+            } catch is CancellationError {}
+            if !throwOnResume {
+                let closed = await old.closed
+                let dialed = await old.dialed
+                XCTAssertTrue(closed)
+                XCTAssertFalse(dialed)
+            }
+            XCTAssertTrue(session.activeTransport === transport)
+            XCTAssertEqual(session.connectionState, .connected)
+            XCTAssertEqual(session.serverName, "replacement")
+            XCTAssertEqual(session.connectingHostLabel, "replacement.invalid")
+            XCTAssertNil(session.lastError)
+        }
+    }
+
+    @MainActor
+    func testDisconnectDuringSuspensionCleanupCancelsRejoin() async throws {
+        let connection = SuccessfulRFBConnection(
+            name: "Mac", version: .apple,
+            appleCommands: [AppleServerCapabilities.displayConfigurationCommand])
+        let session = VNCSession(configuration: VNCConfiguration(
+            videoQualityMode: .standard, displaySizingMode: .matchClient,
+            transportProvider: { _, _ in connection }))
+        defer { session.disconnect() }
+        session.updateRemoteDisplaySize(viewSize: CGSize(width: 800, height: 600), displayScale: 1)
+        try await session.connect(credentials: VNCCredentials(host: "suspend.invalid", password: ""))
+        let connected = await waitUntil { session.connectionState.isConnected }
+        XCTAssertTrue(connected)
+        let transport = try XCTUnwrap(session.activeTransport)
+        await transport.setVirtualDisplayReleaseTiming(timeout: .milliseconds(20), wakeSettle: .zero)
+        let holdsDisplay = await transport.holdsStandardVirtualDisplay
+        XCTAssertTrue(holdsDisplay)
+        XCTAssertTrue(session.serverUsesAppleModifierConvention)
+        var states: [VNCConnectionState] = []
+        _ = session.addConnectionStateObserver { states.append($0) }
+        withObservationTracking {
+            _ = session.serverUsesAppleModifierConvention
+        } onChange: { [weak session] in
+            MainActor.assumeIsolated { session?.disconnect() }
+        }
+        await session.leaveStandardVirtualDisplayForSuspension()
+        XCTAssertEqual(states, [.disconnecting, .disconnected])
+        XCTAssertEqual(session.connectionState, .disconnected)
+        XCTAssertNil(session.connectingHostLabel)
+        XCTAssertNil(session.activeTransport)
+        XCTAssertFalse(session.rejoinAfterSuspension())
+        let closed = await connection.closed
+        XCTAssertTrue(closed)
+    }
+
+    @MainActor
     func testDisconnectDuringServerInitKeepsTheSessionClosed() async throws {
         let commands = [
+            AppleClipboardProtocol.packedScrapMessageType,
             AppleFileTransferProtocol.uploadRequestMessageType,
             AppleFileTransferProtocol.dragOutRequestMessageType,
             AppleFileTransferProtocol.dragMessageType,
             AppleFileTransferProtocol.fileCopyMessageType,
         ]
-        enum CloseAt: CaseIterable { case never, clipboard, upload, download, serverName }
+        enum CloseAt: CaseIterable {
+            case never, clipboard, clipboardRequest, clipboardControl, clipboardContent
+            case encryption, capabilities, modifiers, upload, download, serverName, connected
+        }
         for point in CloseAt.allCases {
             let closeEarly = point != .never
             let connection = SuccessfulRFBConnection(
                 name: "Mac", version: .apple, appleCommands: commands)
             let files: VNCFileTransferController
-            var didConnect = false
+            var states: [VNCConnectionState] = []
+            var clipboardNotifications = 0
             do {
                 let session = VNCSession(configuration: VNCConfiguration(
                     videoQualityMode: .standard, transportProvider: { _, _ in connection }))
                 files = session.fileTransfers
-                _ = session.addConnectionStateObserver { state in
-                    if state.isConnected { didConnect = true }
-                }
-                switch point {
-                case .never:
-                    break
-                case .clipboard:
-                    _ = session.addClipboardCapabilityObserver { [weak session] in
-                        session?.disconnect()
-                    }
-                case .upload, .download, .serverName:
+                _ = session.addConnectionStateObserver { [weak session] state in
+                    states.append(state)
+                    // Arm after .connecting so the next state write is .connected.
+                    guard state == .connecting, let session else { return }
                     withObservationTracking {
-                        if point == .serverName {
-                            _ = session.serverName
-                        } else {
-                            _ = point == .upload ? files.canUpload : files.canDownload
+                        switch point {
+                        case .never, .clipboard: break
+                        case .clipboardRequest: _ = session.supportsRemoteClipboardRequest
+                        case .clipboardControl: _ = session.supportsRemoteSharedClipboardControl
+                        case .clipboardContent: _ = session.clipboardContentSupport
+                        case .encryption: _ = session.negotiatedContentEncryption
+                        case .capabilities: _ = session.serverCapabilities
+                        case .modifiers: _ = session.serverUsesAppleModifierConvention
+                        case .upload: _ = files.canUpload
+                        case .download: _ = files.canDownload
+                        case .serverName: _ = session.serverName
+                        case .connected: _ = session.connectionState
                         }
                     } onChange: { [weak session] in
                         MainActor.assumeIsolated { session?.disconnect() }
                     }
                 }
+                _ = session.addClipboardCapabilityObserver { [weak session] in
+                    clipboardNotifications += 1
+                    if point == .clipboard { session?.disconnect() }
+                }
                 do {
                     try await session.connect(credentials: VNCCredentials(host: "test.invalid", password: ""))
                 } catch is CancellationError where closeEarly {}
-                let reachedState = await waitUntil { didConnect || session.connectionState == .disconnected }
+                let reachedState = await waitUntil {
+                    states.contains(.connected) || session.connectionState == .disconnected
+                }
                 XCTAssertTrue(reachedState, "\(point)")
                 if closeEarly {
                     XCTAssertEqual(session.connectionState, .disconnected, "\(point)")
                 } else {
+                    XCTAssertTrue(session.supportsRemoteClipboardRequest)
+                    XCTAssertTrue(session.supportsRemoteSharedClipboardControl)
+                    XCTAssertEqual(session.clipboardContentSupport, .all)
+                    XCTAssertNotNil(session.negotiatedContentEncryption)
+                    XCTAssertNotNil(session.serverCapabilities)
+                    XCTAssertTrue(session.serverUsesAppleModifierConvention)
                     XCTAssertTrue(files.canUpload)
                     XCTAssertTrue(files.canDownload)
                     session.disconnect()
                 }
+                XCTAssertNil(session.activeTransport, "\(point)")
+                XCTAssertFalse(session.supportsRemoteClipboardRequest, "\(point)")
+                XCTAssertFalse(session.supportsRemoteSharedClipboardControl, "\(point)")
+                XCTAssertEqual(session.clipboardContentSupport, .plainText, "\(point)")
+                XCTAssertNil(session.negotiatedContentEncryption, "\(point)")
+                XCTAssertNil(session.serverCapabilities, "\(point)")
+                XCTAssertFalse(session.serverUsesAppleModifierConvention, "\(point)")
             }
             // Wait for the session to be released before checking the transfer flags.
             let finished = await waitUntil { files.session == nil }
             XCTAssertTrue(finished, "\(point)")
-            XCTAssertEqual(didConnect, !closeEarly, "\(point)")
+            let expected: [VNCConnectionState] = closeEarly
+                ? [.connecting, .disconnecting, .disconnected]
+                : [.connecting, .connected, .disconnecting, .disconnected]
+            XCTAssertEqual(states, expected, "\(point)")
+            let beforeClipboardNotice = [.clipboardRequest, .clipboardControl, .clipboardContent].contains(point)
+            XCTAssertEqual(clipboardNotifications, beforeClipboardNotice ? 0 : 1, "\(point)")
             XCTAssertFalse(files.canUpload, "\(point)")
             XCTAssertFalse(files.canDownload, "\(point)")
         }
+    }
+
+    @MainActor
+    func testDisconnectWhileClearingErrorStopsManualRetryBeforeDial() async throws {
+        let recorder = SuccessfulProviderRecorder()
+        let session = VNCSession(configuration: VNCConfiguration(
+            videoQualityMode: .standard,
+            transportProvider: { recorder.makeConnection(host: $0, port: $1) }))
+        defer { session.disconnect() }
+        session.connectionState = .failed("Connection closed")
+        session.lastError = .connectionClosed
+        withObservationTracking {
+            _ = session.lastError
+        } onChange: { [weak session] in
+            MainActor.assumeIsolated { session?.disconnect() }
+        }
+        do {
+            try await session.connect(credentials: VNCCredentials(host: "retry.invalid", password: ""))
+            XCTFail("Expected the observer to cancel the retry")
+        } catch is CancellationError {}
+        XCTAssertTrue(recorder.recorded.isEmpty)
+        XCTAssertNil(session.connectingHostLabel)
+        XCTAssertNil(session.activeTransport)
+        XCTAssertEqual(session.connectionState, .disconnected)
+    }
+
+    @MainActor
+    func testDisconnectWhileClearingErrorDuringAutomaticReconnect() async throws {
+        let recorder = SuccessfulProviderRecorder()
+        let configuration = VNCConfiguration(
+            videoQualityMode: .standard,
+            reconnectionPolicy: VNCReconnectionPolicy(initialDelay: 0, jitter: 0),
+            transportProvider: { recorder.makeConnection(host: $0, port: $1) })
+        let session = VNCSession(configuration: configuration)
+        defer { session.disconnect() }
+        var states: [VNCConnectionState] = []
+        _ = session.addConnectionStateObserver { [weak session] state in
+            states.append(state)
+            guard case .reconnecting = state, let session else { return }
+            XCTAssertNotNil(session.lastError)
+            withObservationTracking {
+                _ = session.lastError
+            } onChange: { [weak session] in
+                MainActor.assumeIsolated { session?.disconnect() }
+            }
+        }
+
+        let credentials = VNCCredentials(host: "retry.invalid", password: "")
+        try await session.connect(credentials: credentials)
+        let connected = await waitUntil { session.connectionState.isConnected }
+        XCTAssertTrue(connected)
+        let first = try XCTUnwrap(recorder.createdConnections.first)
+        await first.close()
+        let ended = await waitUntil { states.contains(.disconnected) }
+        XCTAssertTrue(ended)
+        XCTAssertEqual(recorder.recorded.count, 2)
+        XCTAssertEqual(states, [.connecting, .connected, .reconnecting(attempt: 1, delay: 0),
+                                .disconnecting, .disconnected])
+        XCTAssertEqual(session.connectionState, .disconnected)
+        XCTAssertNil(session.activeTransport)
+
+        try await session.connect(credentials: credentials)
+        let reused = await waitUntil { session.connectionState.isConnected }
+        XCTAssertTrue(reused)
+        XCTAssertEqual(session.serverName, "attempt-3")
     }
 
     @MainActor
@@ -1843,15 +2275,15 @@ final class VNCConfigurationTransportTests: XCTestCase {
     @MainActor
     private func waitUntil(
         timeout: Duration = .seconds(2),
-        condition: @MainActor () -> Bool
+        condition: @MainActor () async -> Bool
     ) async -> Bool {
         let clock = ContinuousClock()
         let deadline = clock.now.advanced(by: timeout)
         while clock.now < deadline {
-            if condition() { return true }
+            if await condition() { return true }
             try? await Task.sleep(for: .milliseconds(10))
         }
-        return condition()
+        return await condition()
     }
 
     @MainActor

@@ -251,6 +251,14 @@ public actor TCPConnection: RFBConnection {
             handler.finish(throwing: protocolError)
             throw protocolError
         }
+        // close() can run while the bootstrap is suspended, before there
+        // is a channel for it to close. Don't start a new read on that dial.
+        guard !isClosing, !Task.isCancelled else {
+            handler.stopReportingDisconnect()
+            try? await connectedChannel.close().get()
+            handler.finish()
+            throw CancellationError()
+        }
         channel = connectedChannel
         inboundHandler = handler
         inboundQueue = handler.queue
