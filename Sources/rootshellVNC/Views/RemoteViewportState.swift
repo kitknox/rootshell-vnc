@@ -5,10 +5,18 @@ public enum RemoteViewportPanningMode: CaseIterable, Hashable, Sendable {
     case continuous
 }
 
+/// How the remote desktop is sized before user zoom and pan.
+public enum RemoteDesktopFitMode: Hashable, Sendable {
+    /// Show the entire desktop.
+    case entireDesktop
+    /// Fill the available width, cropping vertically when needed.
+    case width
+}
+
 /// Zoom/pan state shared by the lossless and adaptive renderers.
 ///
-/// The state is expressed relative to the aspect-fit desktop: scale 1 is the
-/// complete screen, and offset is measured in view points from its centered
+/// The state is expressed relative to the selected fit mode: scale 1 is the
+/// fitted desktop, and offset is measured in view points from its centered
 /// position. Keeping the transform here gives rendering and input conversion
 /// one source of truth.
 struct RemoteViewportState: Equatable, Sendable {
@@ -17,6 +25,7 @@ struct RemoteViewportState: Equatable, Sendable {
     static let edgeScrollActivationInset: CGFloat = 24
     static let maximumEdgeScrollSpeed: CGFloat = 2_400
 
+    var fitMode: RemoteDesktopFitMode = .entireDesktop
     private(set) var scale: CGFloat = minimumScale
     private(set) var offset: CGSize = .zero
 
@@ -82,7 +91,7 @@ struct RemoteViewportState: Equatable, Sendable {
         framebufferSize: CGSize,
         elapsedTime: Double
     ) -> CGSize {
-        guard scale > Self.minimumScale,
+        guard renderScale(viewSize: viewSize, framebufferSize: framebufferSize) > Self.minimumScale,
               elapsedTime.isFinite, elapsedTime > 0,
               let frame = displayedFrame(
                 viewSize: viewSize,
@@ -116,7 +125,7 @@ struct RemoteViewportState: Equatable, Sendable {
         viewSize: CGSize,
         framebufferSize: CGSize
     ) -> CGSize {
-        guard scale > Self.minimumScale,
+        guard renderScale(viewSize: viewSize, framebufferSize: framebufferSize) > Self.minimumScale,
               let frame = displayedFrame(
             viewSize: viewSize,
             framebufferSize: framebufferSize) else { return .zero }
@@ -317,7 +326,7 @@ struct RemoteViewportState: Equatable, Sendable {
         horizontalInset: CGFloat,
         verticalInset: CGFloat
     ) -> CGSize {
-        guard scale > Self.minimumScale,
+        guard renderScale(viewSize: viewSize, framebufferSize: framebufferSize) > Self.minimumScale,
               viewPoint.x.isFinite, viewPoint.y.isFinite,
               horizontalInset.isFinite, verticalInset.isFinite,
               displayedFrame(
@@ -365,6 +374,24 @@ struct RemoteViewportState: Equatable, Sendable {
         return CGSize(width: fit, height: fit)
     }
 
+    /// Uniform zoom applied to the aspect-fitted content by the view.
+    func renderScale(viewSize: CGSize, framebufferSize: CGSize) -> CGFloat {
+        let fit = Self.fitScale(content: framebufferSize, into: viewSize)
+        return renderScale(viewSize: viewSize, framebufferSize: framebufferSize, fit: fit)
+    }
+
+    private func renderScale(
+        viewSize: CGSize,
+        framebufferSize: CGSize,
+        fit: CGSize
+    ) -> CGFloat {
+        guard fitMode == .width, viewSize.width > 0, viewSize.height > 0,
+              framebufferSize.width > 0, framebufferSize.height > 0 else { return scale }
+
+        let fittedWidth = framebufferSize.width * fit.width
+        return scale * max(1, viewSize.width / fittedWidth)
+    }
+
     func displayedFrame(
         viewSize: CGSize,
         framebufferSize: CGSize
@@ -375,9 +402,10 @@ struct RemoteViewportState: Equatable, Sendable {
         }
 
         let fit = Self.fitScale(content: framebufferSize, into: viewSize)
+        let zoom = renderScale(viewSize: viewSize, framebufferSize: framebufferSize, fit: fit)
         let size = CGSize(
-            width: framebufferSize.width * fit.width * scale,
-            height: framebufferSize.height * fit.height * scale)
+            width: framebufferSize.width * fit.width * zoom,
+            height: framebufferSize.height * fit.height * zoom)
         return CGRect(
             x: (viewSize.width - size.width) / 2 + offset.width,
             y: (viewSize.height - size.height) / 2 + offset.height,

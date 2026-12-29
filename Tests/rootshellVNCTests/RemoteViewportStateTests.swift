@@ -29,6 +29,45 @@ final class RemoteViewportStateTests: XCTestCase {
             framebufferSize: framebufferSize))
     }
 
+    func testWidthFitMapsTouchesIntoCroppedDesktop() throws {
+        let viewport = RemoteViewportState(fitMode: .width)
+        let view = CGSize(width: 960, height: 360)
+        let frame = try XCTUnwrap(viewport.displayedFrame(
+            viewSize: view, framebufferSize: framebufferSize))
+        XCTAssertEqual(frame, CGRect(x: 0, y: -90, width: 960, height: 540))
+        XCTAssertEqual(viewport.renderScale(viewSize: view, framebufferSize: framebufferSize), 1.5)
+
+        let topLeft = try XCTUnwrap(viewport.framebufferPoint(
+            for: .zero, viewSize: view, framebufferSize: framebufferSize))
+        XCTAssertEqual(topLeft.x, 0, accuracy: 0.001)
+        XCTAssertEqual(topLeft.y, 180, accuracy: 0.001)
+
+        let touch = try XCTUnwrap(viewport.framebufferPoint(
+            for: CGPoint(x: 720, y: 300), viewSize: view, framebufferSize: framebufferSize))
+        XCTAssertEqual(touch.x, 1440, accuracy: 0.001)
+        XCTAssertEqual(touch.y, 780, accuracy: 0.001)
+    }
+
+    func testWidthFitMapsTouchesAfterPanAndResize() throws {
+        var viewport = RemoteViewportState(fitMode: .width)
+        let view = CGSize(width: 960, height: 360)
+        viewport.pan(by: CGSize(width: 0, height: 90),
+                     viewSize: view, framebufferSize: framebufferSize)
+        XCTAssertEqual(viewport.framebufferPoint(
+            for: .zero, viewSize: view, framebufferSize: framebufferSize), .zero)
+
+        viewport.reset()
+        let resizedView = CGSize(width: 480, height: 180)
+        let touch = try XCTUnwrap(viewport.framebufferPoint(
+            for: CGPoint(x: 360, y: 150), viewSize: resizedView, framebufferSize: framebufferSize))
+        XCTAssertEqual(touch.x, 1440, accuracy: 0.001)
+        XCTAssertEqual(touch.y, 780, accuracy: 0.001)
+
+        XCTAssertEqual(
+            viewport.displayedFrame(viewSize: viewSize, framebufferSize: framebufferSize),
+            RemoteViewportState().displayedFrame(viewSize: viewSize, framebufferSize: framebufferSize))
+    }
+
     func testNearMatchFillsTheViewExactly() throws {
         // Match Client rounds 1371×1022 points to 1368×1024 on its 8-point grid.
         let view = CGSize(width: 1371, height: 1022)

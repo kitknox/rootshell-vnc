@@ -124,6 +124,7 @@ public struct RemoteDesktopView: View {
     /// viewed on and what the user asked for.
     private let cursorHeight: CGFloat
     private let touchGestures: RemoteTouchGestureConfiguration
+    private let fitMode: RemoteDesktopFitMode
 
     #if canImport(UIKit)
     /// A host-provided accessory can remain visible without the software
@@ -135,6 +136,7 @@ public struct RemoteDesktopView: View {
     #endif
 
     /// `hudMenuExtras` adds the host's own items to the HUD menu.
+    /// Set `fitMode` to `.width` to fit the desktop to the available width.
     public init(
         session: VNCSession,
         keyboardCapture: VNCKeyboardCapture? = nil,
@@ -151,9 +153,12 @@ public struct RemoteDesktopView: View {
         onSharedClipboardUserChange: (@MainActor (Bool) -> Void)? = nil,
         hostOwnsRecoveryChrome: Bool = false,
         brightnessGain: Double = 1.0,
+        fitMode: RemoteDesktopFitMode = .entireDesktop,
         hudMenuExtras: VNCHUDMenuExtras = VNCHUDMenuExtras()
     ) {
         self.session = session
+        self.fitMode = fitMode
+        self._viewport = State(initialValue: RemoteViewportState(fitMode: fitMode))
         self.hostOwnsRecoveryChrome = hostOwnsRecoveryChrome
         self.hudMenuExtras = hudMenuExtras
         self._viewportPanningMode = State(initialValue: initialViewportPanningMode)
@@ -337,7 +342,9 @@ public struct RemoteDesktopView: View {
                         .ignoresSafeArea()
 
                     desktopContent(in: contentSize)
-                        .scaleEffect(viewport.scale)
+                        .scaleEffect(viewport.renderScale(
+                            viewSize: contentSize,
+                            framebufferSize: framebufferSize))
                         .offset(viewport.offset)
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
 
@@ -395,6 +402,11 @@ public struct RemoteDesktopView: View {
                     Button(String(localized: "Cancel", bundle: .module), role: .cancel) {}
                 } message: {
                     Text(String(localized: "The password will be typed into the remote computer. Type Password Only skips Return so you can submit it yourself.", bundle: .module))
+                }
+                .onChange(of: fitMode, initial: true) { _, mode in
+                    guard viewport.fitMode != mode else { return }
+                    viewport.fitMode = mode
+                    viewport.reset()
                 }
                 .onChange(of: geometry.size) { _, newSize in
                     viewport.clampOffset(
