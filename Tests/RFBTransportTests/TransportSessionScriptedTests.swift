@@ -2865,6 +2865,141 @@ final class TransportSessionScriptedTests: XCTestCase {
         await session.disconnect()
     }
 
+    /// macOS 27.3 sends a DisplayInfo2 at unlock and at display wake, and then
+    /// no picture until the subscription is renewed.
+    func testAppleStandardRenewsAutoUpdatesAtOnceAfterDisplayInfo2() async throws {
+        let connection = ScriptedRFBConnection()
+        let (session, decoder) = try await Self.subscribedSession(connection)
+        defer { decoder.cancel() }
+        func layout(_ width: UInt16, _ height: UInt16, resizes: Bool = false) -> Data {
+            let display = AppleDisplayInfo(
+                displayIndex: 1, originX: 0, originY: 0,
+                width: UInt32(width), height: UInt32(height), flags: 1)
+            return Self.layoutUpdate([display], resize: resizes ? (width, height) : nil)
+        }
+
+        let unlocked = await Self.reply(to: layout(8, 8), from: connection)
+        XCTAssertEqual(unlocked, Self.subscription(150, 8, 8))
+        let woken = await Self.reply(to: layout(8, 8), from: connection)
+        XCTAssertEqual(woken, Self.subscription(150, 8, 8))
+        let resized = await Self.reply(to: layout(16, 8, resizes: true), from: connection)
+        XCTAssertEqual(resized, Self.subscription(150, 16, 8), "A new size renews once")
+
+        try await session.setFramebufferUpdatesPaused(true)
+        let paused = await Self.reply(to: layout(16, 8), from: connection)
+        XCTAssertEqual(paused, Self.subscription(-1, 16, 8), "A pause stays a pause")
+        await session.disconnect()
+    }
+
+    /// The size is that of the old display until the Mac answers SetDisplay.
+    func testAppleStandardRenewsAutoUpdatesAfterTheAnswerToSetDisplay() async throws {
+        let connection = ScriptedRFBConnection()
+        let (session, decoder) = try await Self.subscribedSession(connection)
+        defer { decoder.cancel() }
+        let displays = [Int32(0), 8].enumerated().map { index, x in
+            AppleDisplayInfo(
+                displayIndex: UInt32(index + 1), originX: x, originY: 0,
+                width: 8, height: 8, flags: 0)
+        }
+        _ = await Self.reply(to: Self.layoutUpdate([displays[0]]), from: connection)
+
+        let added = await Self.reply(to: Self.layoutUpdate(displays), from: connection)
+        XCTAssertEqual(added, Self.setDisplay(1))
+        let answered = await Self.reply(to: Self.layoutUpdate(displays), from: connection)
+        XCTAssertEqual(
+            answered,
+            Self.subscription(150, 8, 8) + ClientMessage.framebufferUpdateRequest(
+                incremental: false, x: 0, y: 0, width: 8, height: 8).serialize())
+        await session.disconnect()
+    }
+
+    /// A server that answers a renewal with a DisplayInfo2 gets no endless loop.
+    func testAppleStandardLimitsRenewalsAfterDisplayInfo2() async throws {
+        let connection = ScriptedRFBConnection()
+        let (session, decoder) = try await Self.subscribedSession(connection)
+        defer { decoder.cancel() }
+        let renewal = Self.subscription(150, 8, 8)
+        let layout = Self.layoutUpdate([AppleDisplayInfo(
+            displayIndex: 1, originX: 0, originY: 0, width: 8, height: 8, flags: 1)])
+        await connection.setOnSend { $0 == renewal ? layout : nil }
+
+        let sent = await Self.reply(
+            to: layout, from: connection, settling: .milliseconds(500))
+        XCTAssertEqual(
+            Self.occurrenceCount(of: renewal, in: sent),
+            TransportSession.maxAppleAutoUpdateExtraRenewals)
+        await session.disconnect()
+    }
+
+    /// A Standard session at 8 x 8 whose type-9 subscription is active, and the
+    /// task that acknowledges its updates.
+    private static func subscribedSession(
+        _ connection: ScriptedRFBConnection
+    ) async throws -> (TransportSession, Task<Void, Never>) {
+        await connection.enqueueServerBytes(refreshScript())
+        let session = TransportSession(
+            host: "scripted.test", port: 5900, password: "",
+            preferredEncodings: appleDCTEncodings,
+            autoUpdateIntervalMilliseconds: 150, connection: connection)
+        // Updates with a display layout arrive on the event stream.
+        let decoder = Task {
+            for await event in session.events {
+                if case .framebufferUpdate = event {
+                    try? await session.finishFramebufferUpdate()
+                }
+            }
+        }
+        try await session.connect()
+        let first = subscription(150, 8, 8)
+        let subscribed = await waitUntil {
+            await connection.sentBytes().range(of: first) != nil
+        }
+        XCTAssertTrue(subscribed)
+        // The full request that follows the first subscription.
+        try await Task.sleep(for: .milliseconds(50))
+        return (session, decoder)
+    }
+
+    private static func setDisplay(_ displayID: UInt32) -> Data {
+        Data([0x0d, 0x00, 0x00, 0x00]) + uint32Bytes(displayID)
+    }
+
+    private static func subscription(
+        _ interval: Int32, _ width: UInt16, _ height: UInt16
+    ) -> Data {
+        ClientMessage.appleAutoFramebufferUpdate(
+            intervalMilliseconds: interval,
+            x: 0, y: 0, width: width, height: height).serialize()
+    }
+
+    private static func layoutUpdate(
+        _ displays: [AppleDisplayInfo], resize: (width: UInt16, height: UInt16)? = nil
+    ) -> Data {
+        var rects = [(
+            rectangleHeader(x: 0, y: 0, width: 0, height: 0, encoding: 1105),
+            appleDisplayInfo2TestPayload(displays: displays))]
+        if let resize {
+            rects.append((
+                rectangleHeader(
+                    x: 0, y: 0, width: resize.width, height: resize.height, encoding: -223),
+                Data()))
+        }
+        return framebufferUpdate(rects)
+    }
+
+    /// What the client sends after `update`, long before a periodic renewal.
+    private static func reply(
+        to update: Data, from connection: ScriptedRFBConnection,
+        settling: Duration = .milliseconds(50)
+    ) async -> Data {
+        let before = await connection.sentBytes().count
+        await connection.enqueueServerBytes(update)
+        let replied = await waitUntil { await connection.sentBytes().count > before }
+        XCTAssertTrue(replied)
+        try? await Task.sleep(for: settling)
+        return Data(await connection.sentBytes().dropFirst(before))
+    }
+
     private static func refreshScript(
         width: UInt16 = 8, height: UInt16 = 8, displays: [AppleDisplayInfo] = []
     ) -> Data {

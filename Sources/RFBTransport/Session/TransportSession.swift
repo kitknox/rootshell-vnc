@@ -502,6 +502,15 @@ public actor TransportSession {
     private var pendingAppleDCTInitialFullFrameRequest = false
     private var pendingAppleClassicAutoUpdateActivation = false
     private var appleAutoUpdateActive = false
+    /// Set by a DisplayInfo2 while subscribed, cleared when a type-9 message
+    /// is written. macOS 27.3 sends no picture after a DisplayInfo2, also one
+    /// with unchanged sizes (unlock, display wake on the lock screen), until
+    /// the next type-9.
+    private var appleAutoUpdateRenewalPending = false
+    /// Renewals for a DisplayInfo2 since the last periodic one. The limit
+    /// keeps a server that answers each with a DisplayInfo2 out of a loop.
+    private var appleAutoUpdateExtraRenewals = 0
+    static let maxAppleAutoUpdateExtraRenewals = 10
     private var appleAutoUpdateRefreshTask: Task<Void, Never>?
     /// The shortest time between two updates that the server is asked for in
     /// the type-9 subscription of Standard mode; 0 is as fast as it can.
@@ -3534,6 +3543,7 @@ public actor TransportSession {
                 if acceptedAppleMediaStream {
                     try await handleAppleMediaDisplayInfo2(payload)
                 } else {
+                    appleAutoUpdateRenewalPending = appleAutoUpdateActive
                     emitAppleRemoteSessionState(
                         from: payload,
                         source: "standard RFB 1105")
@@ -3647,6 +3657,9 @@ public actor TransportSession {
         if let resize = pendingResize, isCurrentResize(resize) {
             usesDeferredAppleDisplayLayout = false
             try await acceptFramebufferResize(width: resize.width, height: resize.height)
+            // At an unchanged size nothing has renewed yet. The subscription
+            // goes before the type-3 request, as at bootstrap.
+            try await renewAppleAutoUpdateIfNeeded()
             if fullFramebufferRequestPending, appleAutoUpdateActive {
                 // As at bootstrap: the renewed subscription only covers
                 // changes, so one type-3 request fills the new display.
@@ -3678,6 +3691,7 @@ public actor TransportSession {
             continuation?.yield(.appleDisplayLayout(classicAppleDisplayLayout))
             emittedLayoutEvent = true
         }
+        try await renewAppleAutoUpdateIfNeeded()
 
         let receivedPortableFullFrame = rectsWithData.contains(where: { rect, _ in
                (rect.encoding == .tight || rect.encoding == .zlib
@@ -5048,6 +5062,7 @@ public actor TransportSession {
             try await sendClientPayload { [self] in
                 var payload = Data()
                 if appleAutoUpdateActive {
+                    appleAutoUpdateRenewalPending = false
                     payload.append(appleAutoFrameUpdateMessage(
                         intervalMilliseconds: subscriptionIntervalMilliseconds))
                 }
@@ -5259,9 +5274,24 @@ public actor TransportSession {
         guard appleDCTRequested || appleClassicAutoUpdateRequested,
               stateMachine.negotiatedVersion?.isApple == true else { return }
         try await sendClientPayload { [self] in
-            appleAutoFrameUpdateMessage(intervalMilliseconds: subscriptionIntervalMilliseconds)
+            appleAutoUpdateRenewalPending = false
+            return appleAutoFrameUpdateMessage(
+                intervalMilliseconds: subscriptionIntervalMilliseconds)
         }
         framebufferRequestSentNanos = DispatchTime.now().uptimeNanoseconds
+    }
+
+    /// Renew after a DisplayInfo2 without waiting for the periodic renewal, up
+    /// to 10 s later. Past the limit, the periodic renewal is what is left.
+    private func renewAppleAutoUpdateIfNeeded() async throws {
+        guard appleAutoUpdateRenewalPending, appleAutoUpdateActive,
+              // The size is still that of the old display. The answer to
+              // SetDisplay, or its timeout, renews with the new one.
+              appleDisplaySwitch == nil,
+              appleAutoUpdateExtraRenewals < Self.maxAppleAutoUpdateExtraRenewals
+        else { return }
+        appleAutoUpdateExtraRenewals += 1
+        try await sendAppleAutoFrameUpdate()
     }
 
     private func startAppleAutoUpdateRefreshTask() {
@@ -5283,6 +5313,7 @@ public actor TransportSession {
     }
 
     private func refreshAppleAutoUpdate() async throws {
+        appleAutoUpdateExtraRenewals = 0
         guard appleAutoUpdateActive, !framebufferUpdatesPaused, !isDisconnecting else { return }
         try await sendAppleAutoFrameUpdate()
     }
