@@ -648,8 +648,8 @@ public actor TransportSession {
     private var appleMediaControlBuffer = Data()
     private var appleDecryptedRFBBuffer = Data()
     /// A partially received framebuffer update is reparsed from byte zero.
-    /// Keep its original request generation until consumed or discarded.
-    private var decryptedUpdateRequestGeneration: UInt64?
+    /// Snapshot both values before a display request can change geometry.
+    private var decryptedUpdate: (requestGeneration: UInt64, budget: FramebufferUpdateBudget)?
 
     // MARK: Liveness accounting
     //
@@ -853,18 +853,16 @@ public actor TransportSession {
     /// discarding one below its legal maximum corrupts a valid session. The
     /// two largest legal messages are a packed clipboard scrap (capped at
     /// ``AppleClipboardProtocol/maximumClipboardSize``) and a framebuffer
-    /// update, whose worst case is full-screen Raw. Two full frames of
-    /// headroom covers an update whose rectangles overlap.
+    /// update (bounded by the same payload budget as the ordinary reader).
+    /// One extra MiB covers the update header and all UInt16.max rect headers.
     ///
     /// Exceeding this therefore means the drain has genuinely stopped
     /// consuming, and dropping the buffer is the only way to make progress.
     /// The precise wedge detector is the unframeable-encoding branch in
     /// ``drainAppleDecryptedFramebufferUpdate``; this only bounds memory.
     private var appleDecryptedRFBBufferLimit: Int {
-        let fullFrameBytes = Int(fbWidth) * Int(fbHeight) * pixelFormat.bytesPerPixel
-        return max(
-            AppleClipboardProtocol.maximumClipboardSize,
-            fullFrameBytes * 2) + 1024 * 1024
+        let updateLimit = decryptedUpdate?.budget.limit ?? framebufferUpdateBudget.limit
+        return max(AppleClipboardProtocol.maximumClipboardSize, updateLimit) + 1024 * 1024
     }
 
     private struct AppleMediaUDPBinding: Equatable {
@@ -2040,6 +2038,12 @@ public actor TransportSession {
         try await completeFramebufferUpdate(fromDirectSink: true, decodedSuccessfully: decodedSuccessfully)
     }
 
+    private func chargeFramebufferUpdate(payloadBytes: Int) {
+        unacknowledgedUpdates += 1
+        unacknowledgedUpdateBytesQueue.append(payloadBytes)
+        unacknowledgedUpdateBytes += payloadBytes
+    }
+
     private func completeFramebufferUpdate(fromDirectSink: Bool, decodedSuccessfully: Bool) async throws {
         unacknowledgedUpdates = max(0, unacknowledgedUpdates - 1)
         // Failed batches still return flow-control credit, but the old pixels
@@ -3086,23 +3090,50 @@ public actor TransportSession {
                 + "treating as stream desynchronization")
     }
 
-    /// Framebuffer payloads scale with the negotiated screen, so the limit
-    /// does too: twice the current full-screen raw size, floored generously
-    /// for the pre-ServerInit window and mid-negotiation format changes, and
-    /// capped to `TCPConnection.maxExactReadBytes` (256 MiB) for unframed
-    /// encodings such as Raw.
-    private var maxFramebufferPayloadBytes: Int {
-        let geometryLimit = Int(fbWidth) * Int(fbHeight) * pixelFormat.bytesPerPixel * 2
-        return min(
-            TCPConnection.maxExactReadBytes,
-            max(64 * 1024 * 1024, geometryLimit))
+    /// A tiled update can span several exact reads. Allow two Raw frames
+    /// for overlap, with a floor for deferred geometry and a hard ceiling
+    /// of one maximum supported 32-bit framebuffer.
+    struct FramebufferUpdateBudget {
+        let limit: Int
+        private(set) var used = 0
+
+        init(width: UInt16, height: UInt16, bytesPerPixel: Int) {
+            let frameBytes = Int(width) * Int(height) * bytesPerPixel
+            limit = min(FramebufferSizeLimit.maximumPixels * 4,
+                        max(64 * 1024 * 1024, frameBytes * 2))
+        }
+
+        mutating func reserve(_ count: Int) throws {
+            let remaining = limit - used
+            guard count >= 0, count <= remaining else {
+                throw VNCProtocolError.protocolViolation(
+                    "Framebuffer update exceeds payload budget "
+                        + "(requested \(count) bytes, \(remaining) remaining, limit \(limit))")
+            }
+            used += count
+        }
     }
 
-    /// Encodings that forward a 4-byte length prefix alongside their body
-    /// (`Zlib`, `ZRLE`, `Apple Adaptive DCT`) reserve 4 bytes for that header
-    /// so the combined buffer never exceeds `TCPConnection.maxExactReadBytes`.
-    private var maxLengthPrefixedFramebufferPayloadBytes: Int {
-        min(maxFramebufferPayloadBytes, TCPConnection.maxExactReadBytes - 4)
+    private var framebufferUpdateBudget: FramebufferUpdateBudget {
+        FramebufferUpdateBudget(
+            width: fbWidth, height: fbHeight, bytesPerPixel: pixelFormat.bytesPerPixel)
+    }
+
+    /// Unsolicited updates can bypass request pacing. Keep at most the
+    /// normal pipeline window alongside the update being assembled. Wait
+    /// before starting it, since queued bytes may belong to a larger desktop
+    /// and the decoder cannot return credit for a partial update.
+    private func waitForPriorFramebufferUpdates() async {
+        if unacknowledgedUpdateBytes >= maxAutoUpdateUnacknowledgedBytes {
+            await waitForFramebufferCreditIfNeeded()
+        }
+    }
+
+    private func readFramebufferPayload(
+        exactly count: Int, budget: inout FramebufferUpdateBudget
+    ) async throws -> Data {
+        try budget.reserve(count)
+        return try await readControlChannel(exactly: count)
     }
 
     /// Cursors, cursor caches, and cut text are small auxiliary payloads.
@@ -3277,9 +3308,16 @@ public actor TransportSession {
     private func handleFramebufferUpdate(refreshID: UUID?) async throws {
         let displayAtStart = activeAppleDisplayID
         let requestGeneration = displayRequestGeneration
-        let transferStart = DispatchTime.now().uptimeNanoseconds
         readingFramebufferUpdate = true
         defer { readingFramebufferUpdate = false }
+        // A resize during the credit wait or a later read belongs to the
+        // next update. Use this geometry for every rectangle in this one.
+        var budget = framebufferUpdateBudget
+        let maxFramebufferPayloadBytes = min(budget.limit, TCPConnection.maxExactReadBytes)
+        // Zlib, ZRLE and Apple Adaptive DCT retain the four-byte prefix.
+        let maxLengthPrefixedFramebufferPayloadBytes = min(budget.limit, TCPConnection.maxExactReadBytes - 4)
+        await waitForPriorFramebufferUpdates()
+        let transferStart = DispatchTime.now().uptimeNanoseconds
         // padding(1) + numberOfRectangles(2) = 3 bytes
         let headerData = try await readControlChannel(exactly: 3)
         let rectCount = UInt16(headerData[headerData.startIndex + 1]) << 8
@@ -3287,6 +3325,7 @@ public actor TransportSession {
 
         var rectsWithData: [(FramebufferRect, Data)] = []
         rectsWithData.reserveCapacity(Int(rectCount))
+        var updatePayloadBytes = 0
         var pendingResize: FramebufferRect?
         var classicAppleDisplayLayout: [AppleDisplayInfo] = []
         var completeAppleDisplayLayout: [AppleDisplayInfo]?
@@ -3317,7 +3356,7 @@ public actor TransportSession {
                         context: "Raw rect \(rect.width)x\(rect.height)")
                 }
                 if byteCount > 0 {
-                    pixelData = try await readControlChannel(exactly: byteCount)
+                    pixelData = try await readFramebufferPayload(exactly: byteCount, budget: &budget)
                 } else {
                     pixelData = Data()
                 }
@@ -3326,7 +3365,7 @@ public actor TransportSession {
                 // Wire format: UInt32 compressedLength, then compressedLength bytes.
                 // We read the length prefix + compressed data and forward both to the
                 // renderer so it can decompress using its persistent zlib stream.
-                let lenData = try await readControlChannel(exactly: 4)
+                let lenData = try await readFramebufferPayload(exactly: 4, budget: &budget)
                 let compressedLen = Int(lenData[lenData.startIndex]) << 24
                     | Int(lenData[lenData.startIndex + 1]) << 16
                     | Int(lenData[lenData.startIndex + 2]) << 8
@@ -3337,7 +3376,7 @@ public actor TransportSession {
                         context: "\(rect.encoding.displayName) rect")
                 }
                 let compressedData = compressedLen > 0
-                    ? try await readControlChannel(exactly: compressedLen)
+                    ? try await readFramebufferPayload(exactly: compressedLen, budget: &budget)
                     : Data()
                 // Forward length prefix + compressed bytes so the renderer can parse
                 var fullPayload = Data(capacity: 4 + compressedLen)
@@ -3346,12 +3385,12 @@ public actor TransportSession {
                 pixelData = fullPayload
 
             case .tight:
-                pixelData = try await readTightRectanglePayload(rect: rect)
+                pixelData = try await readTightRectanglePayload(rect: rect, budget: &budget)
 
             case .appleMultiVariantScreenshare:
                 // Apple Adaptive DCT (1011) is framed as a big-endian UInt32
                 // byte count followed by one self-typed codec message.
-                let lengthData = try await readControlChannel(exactly: 4)
+                let lengthData = try await readFramebufferPayload(exactly: 4, budget: &budget)
                 let length = Int(lengthData[lengthData.startIndex]) << 24
                     | Int(lengthData[lengthData.startIndex + 1]) << 16
                     | Int(lengthData[lengthData.startIndex + 2]) << 8
@@ -3362,7 +3401,7 @@ public actor TransportSession {
                         context: "Apple Adaptive DCT record")
                 }
                 if length > 0 {
-                    let body = try await readControlChannel(exactly: length)
+                    let body = try await readFramebufferPayload(exactly: length, budget: &budget)
                     var fullPayload = Data(capacity: 4 + length)
                     fullPayload.append(lengthData)
                     fullPayload.append(body)
@@ -3373,7 +3412,7 @@ public actor TransportSession {
 
             case .copyRect:
                 // 4 bytes: srcX(2) + srcY(2)
-                pixelData = try await readControlChannel(exactly: 4)
+                pixelData = try await readFramebufferPayload(exactly: 4, budget: &budget)
 
             case .desktopSize:
                 pixelData = Data()
@@ -3382,11 +3421,12 @@ public actor TransportSession {
                 // ExtendedDesktopSize is not payload-free: one count byte and
                 // three padding bytes are followed by 16 bytes per screen.
                 // Consume it in full or the next RFB message begins mid-layout.
-                var payload = try await readControlChannel(exactly: ExtendedDesktopSizePayload.headerWireSize)
+                var payload = try await readFramebufferPayload(
+                    exactly: ExtendedDesktopSizePayload.headerWireSize, budget: &budget)
                 let payloadSize = ExtendedDesktopSizePayload.wireSize(screenCount: payload[payload.startIndex])
                 let remaining = payloadSize - ExtendedDesktopSizePayload.headerWireSize
                 if remaining > 0 {
-                    payload.append(try await readControlChannel(exactly: remaining))
+                    payload.append(try await readFramebufferPayload(exactly: remaining, budget: &budget))
                 }
                 let layout = try ExtendedDesktopSizePayload(data: payload)
                 if try await noteStandardDesktopSizeSupport(layout, in: rect) {
@@ -3397,7 +3437,7 @@ public actor TransportSession {
 
             case .encryptionInfo:
                 // Apple encryption pseudo-encoding: read 8 bytes
-                let eiData = try await readControlChannel(exactly: 8)
+                let eiData = try await readFramebufferPayload(exactly: 8, budget: &budget)
                 var eiReader = MessageReader(data: eiData)
                 let info = try AppleEncryptionInfo(reader: &eiReader)
                 lastAppleEncryptionInfo = info
@@ -3409,7 +3449,7 @@ public actor TransportSession {
 
             case .serverDisplayInfo:
                 // Apple display info pseudo-encoding: read 24 bytes
-                let diData = try await readControlChannel(exactly: 24)
+                let diData = try await readFramebufferPayload(exactly: 24, budget: &budget)
                 var diReader = MessageReader(data: diData)
                 let info = try AppleDisplayInfo(reader: &diReader)
                 classicAppleDisplayLayout.append(info)
@@ -3430,7 +3470,8 @@ public actor TransportSession {
 
             case .mediaStreamOffer:
                 // Apple RFBMediaStreamMessage1: current macOS payload is 36 bytes.
-                let offerData = try await readControlChannel(exactly: AppleMediaStreamOffer.wirePayloadSize)
+                let offerData = try await readFramebufferPayload(
+                    exactly: AppleMediaStreamOffer.wirePayloadSize, budget: &budget)
                 // The first offer answers our SetEncryption; only a later one
                 // can confirm a display release's own 0x12.
                 let answersSetEncryption = deferredServerInit != nil
@@ -3447,7 +3488,7 @@ public actor TransportSession {
                 // In password-only capability mode macOS carries the initial
                 // media-stream message 1 inside encoding 1010, prefixed by a
                 // UInt16 payload size. It is not a payload-free marker.
-                var payload = try await readControlChannel(exactly: 2)
+                var payload = try await readFramebufferPayload(exactly: 2, budget: &budget)
                 let length = Int(payload[payload.startIndex]) << 8
                     | Int(payload[payload.startIndex + 1])
                 guard length <= Self.maxAuxiliaryPayloadBytes else {
@@ -3457,7 +3498,7 @@ public actor TransportSession {
                         context: "Apple HEVC control rectangle")
                 }
                 if length > 0 {
-                    payload.append(try await readControlChannel(exactly: length))
+                    payload.append(try await readFramebufferPayload(exactly: length, budget: &budget))
                 }
                 let offerData = Data(payload.dropFirst(2))
                 var avcPayload = Data([0x00, 0x00, 0x03, 0xf2])
@@ -3483,7 +3524,7 @@ public actor TransportSession {
                         context: "Cursor rect \(rect.width)x\(rect.height)")
                 }
                 if totalBytes > 0 {
-                    pixelData = try await readControlChannel(exactly: totalBytes)
+                    pixelData = try await readFramebufferPayload(exactly: totalBytes, budget: &budget)
                 } else {
                     pixelData = Data()
                 }
@@ -3500,7 +3541,7 @@ public actor TransportSession {
                         context: "XCursor rect \(rect.width)x\(rect.height)")
                 }
                 if totalBytes > 0 {
-                    pixelData = try await readControlChannel(exactly: totalBytes)
+                    pixelData = try await readFramebufferPayload(exactly: totalBytes, budget: &budget)
                 } else {
                     pixelData = Data()
                 }
@@ -3513,17 +3554,17 @@ public actor TransportSession {
             case .unknown(let value) where value == 1101:
                 // Legacy Apple display layout: 10-byte header followed by
                 // 28 bytes per display. The count is the final UInt16.
-                var payload = try await readControlChannel(exactly: 10)
+                var payload = try await readFramebufferPayload(exactly: 10, budget: &budget)
                 let count = Int(payload[payload.startIndex + 8]) << 8
                     | Int(payload[payload.startIndex + 9])
                 if count > 0 {
-                    payload.append(try await readControlChannel(exactly: count * 28))
+                    payload.append(try await readFramebufferPayload(exactly: count * 28, budget: &budget))
                 }
                 pixelData = payload
 
             case .unknown(let value) where value == 1104:
                 // Apple cursor cache record: id + payload byte count.
-                var payload = try await readControlChannel(exactly: 8)
+                var payload = try await readFramebufferPayload(exactly: 8, budget: &budget)
                 let length = Int(payload[payload.startIndex + 4]) << 24
                     | Int(payload[payload.startIndex + 5]) << 16
                     | Int(payload[payload.startIndex + 6]) << 8
@@ -3534,18 +3575,18 @@ public actor TransportSession {
                         context: "Apple cursor cache record")
                 }
                 if length > 0 {
-                    payload.append(try await readControlChannel(exactly: length))
+                    payload.append(try await readFramebufferPayload(exactly: length, budget: &budget))
                 }
                 pixelData = payload
 
             case .unknown(let value) where value == 1105:
                 // Apple DisplayInfo2: a UInt16 byte count followed by the
                 // complete display-layout structure.
-                var payload = try await readControlChannel(exactly: 2)
+                var payload = try await readFramebufferPayload(exactly: 2, budget: &budget)
                 let length = Int(payload[payload.startIndex]) << 8
                     | Int(payload[payload.startIndex + 1])
                 if length > 0 {
-                    payload.append(try await readControlChannel(exactly: length))
+                    payload.append(try await readFramebufferPayload(exactly: length, budget: &budget))
                 }
                 if acceptedAppleMediaStream {
                     try await handleAppleMediaDisplayInfo2(payload)
@@ -3583,7 +3624,7 @@ public actor TransportSession {
                 // ordinary RFB stream instead of moving into encrypted record
                 // framing. These records use the same UInt16 length prefix as
                 // their decrypted counterparts.
-                var payload = try await readControlChannel(exactly: 2)
+                var payload = try await readFramebufferPayload(exactly: 2, budget: &budget)
                 let length = Int(payload[payload.startIndex]) << 8
                     | Int(payload[payload.startIndex + 1])
                 guard length <= Self.maxAuxiliaryPayloadBytes else {
@@ -3592,7 +3633,7 @@ public actor TransportSession {
                         context: "Apple media control (value)")
                 }
                 if length > 0 {
-                    payload.append(try await readControlChannel(exactly: length))
+                    payload.append(try await readFramebufferPayload(exactly: length, budget: &budget))
                 }
                 if value == 1109 {
                     try await sendAppleMediaInitialSetDisplayIfNeeded()
@@ -3627,6 +3668,8 @@ public actor TransportSession {
                 pixelData = Data()
             }
 
+            // Some metadata is consumed here and never reaches the renderer.
+            updatePayloadBytes += pixelData.count
             rectsWithData.append((rect, pixelData))
             if rect.isSuccessfulDesktopResize {
                 pendingResize = rect
@@ -3716,9 +3759,7 @@ public actor TransportSession {
         framebufferUpdateCount &+= 1
         framebufferRectCount &+= UInt64(rectsWithData.count)
         framebufferBytesReceived &+= UInt64(4 + rectsWithData.count * FramebufferRect.wireSize)
-        var updatePayloadBytes = 0
         for (rect, payload) in rectsWithData {
-            updatePayloadBytes += payload.count
             framebufferBytesReceived &+= UInt64(payload.count)
             if rect.encoding.isFramebufferContent {
                 var traffic = framebufferEncodingTraffic[rect.encoding] ?? (0, 0)
@@ -3772,9 +3813,7 @@ public actor TransportSession {
         // Track in-flight credit BEFORE delivering to a direct off-MainActor
         // sink so a fast sink returning credit synchronously or immediately
         // on another queue can never underflow `unacknowledgedUpdates`.
-        unacknowledgedUpdates += 1
-        unacknowledgedUpdateBytesQueue.append(updatePayloadBytes)
-        unacknowledgedUpdateBytes += updatePayloadBytes
+        chargeFramebufferUpdate(payloadBytes: updatePayloadBytes)
         if emittedLayoutEvent, isFullFramebufferPending, fullRefresh?.targets != refreshTargets {
             restartFullRefreshIfNeeded()
         }
@@ -3850,8 +3889,10 @@ public actor TransportSession {
     /// framing for the renderer. A wrong byte count here desynchronizes the
     /// entire RFB stream, so derive the basic-filter payload size exactly as
     /// specified instead of scanning for the next message boundary.
-    private func readTightRectanglePayload(rect: FramebufferRect) async throws -> Data {
-        let controlData = try await readControlChannel(exactly: 1)
+    private func readTightRectanglePayload(
+        rect: FramebufferRect, budget: inout FramebufferUpdateBudget
+    ) async throws -> Data {
+        let controlData = try await readFramebufferPayload(exactly: 1, budget: &budget)
         let control = controlData[controlData.startIndex]
         try rect.checkTightSize(control: control)
         let compression = control >> 4
@@ -3866,17 +3907,17 @@ public actor TransportSession {
 
         switch compression {
         case 8: // Fill
-            payload.append(try await readControlChannel(exactly: tightPixelSize))
+            payload.append(try await readFramebufferPayload(exactly: tightPixelSize, budget: &budget))
 
         case 9: // JPEG
-            let (lengthBytes, length) = try await readTightCompactLength()
+            let (lengthBytes, length) = try await readTightCompactLength(budget: &budget)
             payload.append(lengthBytes)
-            if length > 0 { payload.append(try await readControlChannel(exactly: length)) }
+            payload.append(try await readFramebufferPayload(exactly: length, budget: &budget))
 
         case 0...7: // Basic compression, optionally with an explicit filter.
             var filter: UInt8 = 0
             if compression & 0x04 != 0 {
-                let filterData = try await readControlChannel(exactly: 1)
+                let filterData = try await readFramebufferPayload(exactly: 1, budget: &budget)
                 filter = filterData[filterData.startIndex]
                 payload.append(filterData)
             }
@@ -3885,10 +3926,11 @@ public actor TransportSession {
             let height = Int(rect.height)
             let uncompressedSize: Int
             if filter == 1 {
-                let paletteSizeData = try await readControlChannel(exactly: 1)
+                let paletteSizeData = try await readFramebufferPayload(exactly: 1, budget: &budget)
                 payload.append(paletteSizeData)
                 let paletteSize = Int(paletteSizeData[paletteSizeData.startIndex]) + 1
-                payload.append(try await readControlChannel(exactly: paletteSize * tightPixelSize))
+                payload.append(try await readFramebufferPayload(
+                    exactly: paletteSize * tightPixelSize, budget: &budget))
                 uncompressedSize = paletteSize == 2
                     ? ((width + 7) / 8) * height
                     : width * height
@@ -3898,12 +3940,12 @@ public actor TransportSession {
 
             if uncompressedSize < 12 {
                 if uncompressedSize > 0 {
-                    payload.append(try await readControlChannel(exactly: uncompressedSize))
+                    payload.append(try await readFramebufferPayload(exactly: uncompressedSize, budget: &budget))
                 }
             } else {
-                let (lengthBytes, length) = try await readTightCompactLength()
+                let (lengthBytes, length) = try await readTightCompactLength(budget: &budget)
                 payload.append(lengthBytes)
-                if length > 0 { payload.append(try await readControlChannel(exactly: length)) }
+                payload.append(try await readFramebufferPayload(exactly: length, budget: &budget))
             }
 
         default:
@@ -3913,11 +3955,13 @@ public actor TransportSession {
         return payload
     }
 
-    private func readTightCompactLength() async throws -> (Data, Int) {
+    private func readTightCompactLength(
+        budget: inout FramebufferUpdateBudget
+    ) async throws -> (Data, Int) {
         var bytes = Data()
         var value = 0
         for index in 0..<3 {
-            let byteData = try await readControlChannel(exactly: 1)
+            let byteData = try await readFramebufferPayload(exactly: 1, budget: &budget)
             let byte = byteData[byteData.startIndex]
             bytes.append(byte)
             value |= Int(byte & 0x7F) << (7 * index)
@@ -4422,7 +4466,7 @@ public actor TransportSession {
                     drainedAppleMediaControlBytes = 0
                     appleMediaControlBuffer.removeAll(keepingCapacity: true)
                     appleDecryptedRFBBuffer.removeAll(keepingCapacity: true)
-                    decryptedUpdateRequestGeneration = nil
+                    decryptedUpdate = nil
                 }
                 emittedAppleMediaControlDiagnostics = 0
                 appleMediaServerPacketID = 0
@@ -5063,8 +5107,7 @@ public actor TransportSession {
             if awaitingAppleDCTBootstrap {
                 resetAppleDCTBootstrapCoverage()
             }
-            unacknowledgedUpdates += 1
-            unacknowledgedUpdateBytesQueue.append(0)
+            chargeFramebufferUpdate(payloadBytes: 0)
             pendingAsyncStreamFramebufferUpdates += 1
             continuation?.yield(.framebufferUpdate([(
                 FramebufferRect(
@@ -6349,6 +6392,7 @@ public actor TransportSession {
             // Incomplete messages return normally. A failed message cannot
             // be resumed, so release its storage before the session closes.
             appleDecryptedRFBBuffer.removeAll(keepingCapacity: false)
+            decryptedUpdate = nil
             throw error
         }
         let limit = appleDecryptedRFBBufferLimit
@@ -6359,7 +6403,7 @@ public actor TransportSession {
                     + "(\(appleDecryptedRFBBuffer.count) buffered); "
                     + "discarding to restore progress")
             appleDecryptedRFBBuffer.removeAll(keepingCapacity: false)
-            decryptedUpdateRequestGeneration = nil
+            decryptedUpdate = nil
         }
     }
 
@@ -6462,8 +6506,15 @@ public actor TransportSession {
     }
 
     private func drainAppleDecryptedFramebufferUpdate() async throws -> Bool {
-        let requestGeneration = decryptedUpdateRequestGeneration ?? displayRequestGeneration
-        decryptedUpdateRequestGeneration = requestGeneration
+        let update = decryptedUpdate ?? (
+            requestGeneration: displayRequestGeneration, budget: framebufferUpdateBudget)
+        if decryptedUpdate == nil {
+            decryptedUpdate = update
+            await waitForPriorFramebufferUpdates()
+        }
+        // Replay reservations from zero on every pass over the buffered prefix.
+        var budget = update.budget
+        let requestGeneration = update.requestGeneration
         let base = appleDecryptedRFBBuffer.startIndex
         guard base + 4 <= appleDecryptedRFBBuffer.endIndex else { return false }
 
@@ -6567,11 +6618,12 @@ public actor TransportSession {
                             + "\(rect.width)x\(rect.height); "
                             + "dropping \(appleDecryptedRFBBuffer.count) buffered bytes to resynchronize")
                     appleDecryptedRFBBuffer.removeAll(keepingCapacity: true)
-                    decryptedUpdateRequestGeneration = nil
+                    decryptedUpdate = nil
                 }
                 return false
             }
 
+            try budget.reserve(pixelDataLength)
             guard offset + pixelDataLength <= appleDecryptedRFBBuffer.endIndex else { return false }
             let pixelData = Data(appleDecryptedRFBBuffer[offset..<offset + pixelDataLength])
             offset += pixelDataLength
@@ -6608,7 +6660,7 @@ public actor TransportSession {
         }
 
         appleDecryptedRFBBuffer.removeSubrange(base..<offset)
-        decryptedUpdateRequestGeneration = nil
+        decryptedUpdate = nil
         if let resize = pendingResize, isCurrentResize(resize) {
             usesDeferredAppleDisplayLayout = false
             try await acceptFramebufferResize(width: resize.width, height: resize.height)
@@ -6616,7 +6668,7 @@ public actor TransportSession {
         // Match the ordinary framebuffer path's single-update credit. The
         // consumer applies cursor/layout metadata, then finishFramebufferUpdate
         // sends the next encrypted incremental request.
-        unacknowledgedUpdates += 1
+        chargeFramebufferUpdate(payloadBytes: budget.used)
         deferredUpdateRequest = true
         continuation?.yield(.framebufferUpdate(rectsWithData))
         return true

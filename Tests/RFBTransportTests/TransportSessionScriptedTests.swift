@@ -707,6 +707,72 @@ final class TransportSessionScriptedTests: XCTestCase {
         XCTAssertEqual(generations, [1, 2])
     }
 
+    func testDecryptedFramebufferUpdateBudgetKeepsOriginalGeometryAcrossResize() async throws {
+        let mac = try await connectedVirtualDisplay()
+        let resize = Self.rectangleHeader(
+            x: 0, y: 0, width: 6016, height: 3384, encoding: Encoding.desktopSize.rawValue)
+        try await mac.session.ingestAppleDecryptedRFBPayload(
+            Self.framebufferUpdate([(resize, Data())]))
+
+        // This 6K Raw body fits the original budget but exceeds the 1080p
+        // floor. Split its header and then reparse it with a partial body.
+        let raw = Self.rectangleHeader(
+            x: 0, y: 0, width: 6016, height: 3384, encoding: Encoding.raw.rawValue)
+        let update = Self.framebufferUpdate([(raw, Data())])
+        try await mac.session.ingestAppleDecryptedRFBPayload(update.dropLast())
+        _ = try await mac.session.requestRemoteDisplaySize(
+            pixelWidth: 1920, pixelHeight: 1080, pointWidth: 1920, pointHeight: 1080)
+        XCTAssertEqual(mac.session.latestVirtualDisplayRequest?.generation, 2)
+        try await mac.session.ingestAppleDecryptedRFBPayload(Data(update.suffix(1)))
+        try await mac.session.ingestAppleDecryptedRFBPayload(Data([0, 0, 0, 0]))
+        await mac.session.disconnect()
+    }
+
+    func testPlaintextFramebufferUpdateKeepsRectangleLimitsAcrossCreditWait() async throws {
+        for encoding: Encoding in [.raw, .zlib, .zrle, .appleMultiVariantScreenshare] {
+            let mac = try await connectedVirtualDisplay()
+            // Announce a 6K desktop and fill the credit window with one tile.
+            let tile = Self.rectangleHeader(
+                x: 0, y: 0, width: 1024, height: 1024, encoding: Encoding.raw.rawValue)
+            let resize = Self.rectangleHeader(
+                x: 0, y: 0, width: 6016, height: 3384, encoding: Encoding.desktopSize.rawValue)
+            let first = Self.framebufferUpdate([
+                (tile, Data(repeating: 0, count: 4 * 1024 * 1024)), (resize, Data()),
+            ])
+            let baseline = await mac.session.statisticsSnapshot()
+            await mac.connection.enqueueServerBytes(first)
+            let delivered = await Self.waitUntil {
+                await mac.session.statisticsSnapshot().framebufferUpdateCount > baseline.framebufferUpdateCount
+            }
+            XCTAssertTrue(delivered)
+
+            // Send just the next message type. The plaintext reader captures
+            // its geometry and waits for credit before reading the header.
+            await mac.connection.enqueueServerBytes(Data([0]))
+            let waiting = await Self.waitUntil {
+                await mac.session.statisticsSnapshot().controlChannelBytesReceived
+                    > baseline.controlChannelBytesReceived + UInt64(first.count)
+            }
+            XCTAssertTrue(waiting)
+            _ = try await mac.session.requestRemoteDisplaySize(
+                pixelWidth: 1920, pixelHeight: 1080, pointWidth: 1920, pointHeight: 1080)
+            XCTAssertEqual(mac.session.latestVirtualDisplayRequest?.generation, 2)
+
+            // The declared body exceeds the new 64 MiB limit. Omit it and
+            // verify that the reader requests it after the old tile is acknowledged.
+            let header = Self.rectangleHeader(
+                x: 0, y: 0, width: 6016, height: 3384, encoding: encoding.rawValue)
+            let prefix = encoding == .raw ? Data() : Self.uint32Bytes(6016 * 3384 * 4)
+            let next = Self.framebufferUpdate([(header, prefix)])
+            await mac.connection.enqueueServerBytes(next.dropFirst())
+            let generations = await Self.resizeGenerations(mac.session, count: 1)
+            XCTAssertEqual(generations, [1])
+            let readingBody = await Self.waitUntil { await mac.connection.hasPendingRead }
+            await mac.session.disconnect()
+            XCTAssertTrue(readingBody, "Rejected the in-flight \(encoding) rectangle after a shrink")
+        }
+    }
+
     func testStagedRemoteDisplayRequestMarksResizeUnsettled() async throws {
         let states = LockedResizeSettledStates()
         let session = TransportSession(
@@ -2319,6 +2385,134 @@ final class TransportSessionScriptedTests: XCTestCase {
         guard case .protocolViolation = observedError else {
             return XCTFail("Expected protocolViolation, got \(String(describing: observedError))")
         }
+        await session.disconnect()
+    }
+
+    func testFramebufferUpdateBudgetCountsTightAndZlibFramingBeforeBodyRead() async throws {
+        // The 64 MiB floor applies to this small desktop. Omit the final
+        // body so only a legal read can reach the scripted EOF.
+        let limit = 64 * 1024 * 1024
+        let tight = Self.rectangleHeader(
+            x: 0, y: 0, width: 1, height: 1, encoding: Encoding.tight.rawValue)
+        let zlib = Self.rectangleHeader(
+            x: 0, y: 0, width: 1, height: 1, encoding: Encoding.zlib.rawValue)
+        // Explicit palette filter, two RGB entries and one index byte.
+        let palette = Data([0x40, 1, 1, 0, 0, 0, 255, 255, 255, 0])
+        let jpeg = Data([0x90, 2, 0xff, 0xd8])
+        let remaining = limit - palette.count - jpeg.count - 4
+        for extra in [0, 1] {
+            let connection = ScriptedRFBConnection()
+            var script = ProtocolVersion.v3_8.wireBytes()
+            script.append(contentsOf: [1, SecurityType.none.rawValue, 0, 0, 0, 0])
+            script.append(Self.serverInitMessage(width: 800, height: 600, name: "budget"))
+            await connection.enqueueServerBytes(script)
+            let session = TransportSession(
+                host: "budget.test", port: 5900, password: "",
+                preferredEncodings: [.tight, .zlib, .raw], connection: connection)
+            try await session.connect()
+            await connection.enqueueServerBytes(Self.framebufferUpdate([
+                (tight, palette), (tight, jpeg),
+                (zlib, Self.uint32Bytes(UInt32(remaining + extra))),
+            ]))
+            await connection.finishServerStream()
+
+            let error = await Self.withTimeout(seconds: 2) { () -> VNCProtocolError? in
+                for await event in session.events {
+                    if case .framebufferUpdate = event { XCTFail("Delivered a partial update") }
+                    if case .error(let error) = event { return error }
+                }
+                return nil
+            } ?? nil
+            await session.disconnect()
+            if extra == 0 {
+                XCTAssertEqual(error, .connectionClosed)
+            } else if case .protocolViolation(let message) = error {
+                XCTAssertTrue(message.contains("Framebuffer update exceeds payload budget"))
+            } else {
+                XCTFail("Expected rejection before reading the body, got \(String(describing: error))")
+            }
+        }
+    }
+
+    func testDecryptedFramebufferUpdateBudgetSpansRecords() async throws {
+        let session = TransportSession(
+            host: "budget.test", port: 5900, password: "",
+            preferredEncodings: [.raw], connection: ScriptedRFBConnection())
+        // The second Raw rectangle fits alone, but not after the first pixel.
+        let update = Self.framebufferUpdate([
+            (Self.rectangleHeader(
+                x: 0, y: 0, width: 1, height: 1, encoding: Encoding.raw.rawValue),
+             Data([1, 2, 3, 4])),
+            (Self.rectangleHeader(
+                x: 0, y: 0, width: 4096, height: 4096, encoding: Encoding.raw.rawValue),
+             Data()),
+        ])
+        try await session.ingestAppleDecryptedRFBPayload(update.dropLast())
+        do {
+            try await session.ingestAppleDecryptedRFBPayload(Data(update.suffix(1)))
+            XCTFail("Waited for the over-budget Raw body")
+        } catch VNCProtocolError.protocolViolation(let message) {
+            XCTAssertTrue(message.contains("Framebuffer update exceeds payload budget"))
+        }
+        await session.disconnect()
+    }
+
+    func testFramebufferUpdateBudgetAllowsTiledLargeDesktops() throws {
+        // Exercise the real reservations without allocating hundreds of MiB.
+        let tileBytes = 6016 * 3384 * 4
+        XCTAssertLessThan(tileBytes, TCPConnection.maxExactReadBytes)
+        for rows: UInt16 in [1, 2] {
+            var budget = TransportSession.FramebufferUpdateBudget(
+                width: 4 * 6016, height: rows * 3384, bytesPerPixel: 4)
+            for _ in 0..<(4 * Int(rows)) {
+                try budget.reserve(tileBytes)
+            }
+            XCTAssertGreaterThan(budget.used, TCPConnection.maxExactReadBytes)
+            XCTAssertLessThanOrEqual(budget.limit, FramebufferSizeLimit.maximumPixels * 4)
+            try budget.reserve(budget.limit - budget.used)
+            XCTAssertThrowsError(try budget.reserve(1))
+        }
+    }
+
+    func testFramebufferUpdateBudgetWaitsForOldFrameAfterShrink() async throws {
+        let connection = ScriptedRFBConnection()
+        var script = ProtocolVersion.v3_8.wireBytes()
+        script.append(contentsOf: [1, SecurityType.none.rawValue, 0, 0, 0, 0])
+        script.append(Self.serverInitMessage(width: 6016, height: 3384, name: "resize"))
+        await connection.enqueueServerBytes(script)
+        let session = TransportSession(
+            host: "budget.test", port: 5900, password: "",
+            preferredEncodings: [.raw, .desktopSize], connection: connection)
+        let delivered = LockedIntCounter()
+        await session.setFramebufferUpdateSink { _ in
+            delivered.increment()
+            return true
+        }
+        try await session.connect()
+
+        // A tile large enough to fill the pipeline window exercises the
+        // same credit wait as a full 6K frame without allocating one.
+        var burst = Self.framebufferUpdate([
+            (Self.rectangleHeader(
+                x: 0, y: 0, width: 1024, height: 1025, encoding: Encoding.raw.rawValue),
+             Data(repeating: 0, count: 1024 * 1025 * 4)),
+            (Self.rectangleHeader(
+                x: 0, y: 0, width: 1920, height: 1080, encoding: Encoding.desktopSize.rawValue),
+             Data()),
+        ])
+        burst.append(Self.framebufferUpdate([(
+            Self.rectangleHeader(
+                x: 0, y: 0, width: 1, height: 1, encoding: Encoding.raw.rawValue),
+            Data([1, 2, 3, 4])
+        )]))
+        await connection.enqueueServerBytes(burst)
+        let gotFirst = await Self.waitUntil { delivered.value >= 1 }
+        XCTAssertTrue(gotFirst)
+        try await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(delivered.value, 1)
+        try await session.finishDirectFramebufferUpdate()
+        let gotSecond = await Self.waitUntil { delivered.value == 2 }
+        XCTAssertTrue(gotSecond)
         await session.disconnect()
     }
 
