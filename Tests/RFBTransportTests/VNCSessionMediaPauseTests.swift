@@ -168,6 +168,30 @@ final class VNCSessionMediaPauseTests: XCTestCase {
         XCTAssertEqual(requests.count, before + 1)
     }
 
+    /// A Mac offers its stream twice at the start. The second offer replaces
+    /// the decoder, so the first one's watchdog never sees a picture.
+    @MainActor
+    func testAReplacedStreamOfferRequestsNoKeyframes() async throws {
+        let viewer = try await connect()
+        defer { viewer.disconnect() }
+        let mac = try XCTUnwrap(macs.all.first)
+        let configuration = try await mac.sendMediaMessageOne()
+        await mac.offerStream()
+        try await mac.sendMediaMessageTwo()
+        let isAnswered = await waitUntil {
+            await viewer.activeTransport?.appleMediaRequests.pending.isEmpty == true
+        }
+        XCTAssertTrue(isAnswered)
+        try mac.sendPicture(configuration)
+        let hasPicture = await waitUntil {
+            await viewer.currentStatistics()?.framesDecoded ?? 0 > 0
+        }
+        XCTAssertTrue(hasPicture)
+        try await Task.sleep(for: .seconds(4))
+        XCTAssertEqual(mac.takeKeyframeRequests(), [])
+        XCTAssertEqual(macs.all.count, 1)
+    }
+
     @MainActor
     func testSessionsThatMustNotPauseKeepStreaming() async throws {
         let sessions: [(String, connect: () async throws -> VNCSession, mayPause: Bool)] = [

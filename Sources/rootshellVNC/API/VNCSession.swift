@@ -5910,9 +5910,10 @@ public final class VNCSession {
                 var lastStatus = (decoded: 0, sources: 0)
                 for tick in 1...14 {
                     try? await Task.sleep(for: .seconds(1))
-                    // A newer media generation has its own watchdog, and its
-                    // tiles reset the count this one reads.
+                    // A newer stream or media generation has its own watchdog.
+                    // This one no longer counts the tiles that decode.
                     guard let transport, let m = watchdogManager, m.isStreamActive,
+                          m.decodeProgress.streamGeneration == streamGeneration,
                           m.currentMediaGeneration == startingMediaGeneration else { return }
                     // This watchdog owns display zero's decoder. The transport
                     // source count includes every negotiated display, so use

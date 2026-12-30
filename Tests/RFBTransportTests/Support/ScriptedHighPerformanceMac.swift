@@ -132,6 +132,22 @@ final class ScriptedHighPerformanceMac: @unchecked Sendable {
         await connection.enqueueServerBytes(Self.avcUpdate(body))
     }
 
+    /// The stream offer that a Mac sends right after its first message 1.
+    func offerStream() async {
+        var offer = Data(repeating: 0, count: AppleMediaStreamOffer.wirePayloadSize)
+        offer[1] = 1 // version
+        offer[3] = 1 // message 1
+        Self.store(Self.audioPort, in: &offer, at: 8)
+        offer[13] = 1 // audio flags
+        Self.store(Self.videoPort, in: &offer, at: 14)
+        offer[19] = 0x01 // video flags
+        var update = Data([0, 0, 0, 1])
+        update.append(Data(repeating: 0, count: 8)) // empty rectangle
+        update.append(contentsOf: [0x00, 0x00, 0x04, 0x4f])
+        update.append(offer)
+        await connection.enqueueServerBytes(update)
+    }
+
     /// Media message 2: the server accepts the offers.
     func sendMediaMessageTwo(displays: Int = 1) async throws {
         let plist = try PropertyListSerialization.data(
