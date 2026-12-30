@@ -264,6 +264,26 @@ final class VNCFileTransferControllerTests: XCTestCase {
         XCTAssertNotNil(finished.error)
     }
 
+    /// Sizes come from the server: absurd ones must saturate, not trap, both
+    /// while sessions run together and once they have finished.
+    func testWriterSaturatesTotalsClaimedByTheMac() async throws {
+        let events = WriterEvents()
+        let writer = DownloadWriter(folder: try temporaryFolder()) { events.append($0) }
+        let sessions: [UInt32] = [1, 2]
+        let summary = P.Summary(totalBytes: .max, fileCount: 1, folderCount: 0)
+        for session in sessions { writer.addSession(session) }
+        feed(writer, sessions.map { .summary(session: $0, summary) })
+        for session in sessions {
+            feed(writer, [
+                .item(session: session, .init(kind: .file, name: "\(session).txt", level: 0, dataSize: 3)),
+                .fileData(session: session, Data("ok\n".utf8)),
+                .end(session: session, status: 0),
+            ])
+        }
+        let progress = try await events.progress(written: 6)
+        XCTAssertEqual(progress.total, .max)
+    }
+
     // MARK: - Helpers
 
     private func reply(paths: [String], handle: UInt32 = 1) -> P.DragOutReply {
@@ -288,6 +308,20 @@ private final class WriterEvents {
     private var events: [DownloadWriter.Event] = []
 
     func append(_ event: DownloadWriter.Event) { events.append(event) }
+
+    func progress(written expected: Int64) async throws -> (total: Int64, written: Int64) {
+        for _ in 0..<200 {
+            for event in events {
+                if case .progress(let total, let written) = event, written == expected {
+                    return (total, written)
+                }
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        struct Timeout: Error {}
+        XCTFail("Writer never reported \(expected) bytes")
+        throw Timeout()
+    }
 
     func finished() async throws -> (url: URL?, error: String?) {
         for _ in 0..<200 {

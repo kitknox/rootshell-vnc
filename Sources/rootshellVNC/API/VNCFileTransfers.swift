@@ -1164,7 +1164,7 @@ final class DownloadWriter: @unchecked Sendable {
                     bundle: .module)
             }
             // Finished sessions leave `streams`; keep their bytes in the totals.
-            finishedTotal += max(stream.total, stream.written)
+            finishedTotal = Self.saturatingSum(finishedTotal, max(stream.total, stream.written))
             finishedWritten += stream.written
             streams[session] = nil
             reportProgress(force: true)
@@ -1301,10 +1301,17 @@ final class DownloadWriter: @unchecked Sendable {
         let now = ContinuousClock.now
         if !force, let last = lastProgress, now - last < .milliseconds(100) { return }
         lastProgress = now
-        let total = streams.values.reduce(0) { $0 + $1.total }
+        let total = streams.values.reduce(finishedTotal) { Self.saturatingSum($0, $1.total) }
         let written = streams.values.reduce(0) { $0 + $1.written }
-        let event = Event.progress(total: total + finishedTotal, written: written + finishedWritten)
+        let event = Event.progress(total: total, written: written + finishedWritten)
         Task { @MainActor in self.onEvent(event) }
+    }
+
+    /// Totals are whatever the server claims, so their sum may not fit.
+    /// Both operands are never negative.
+    private static func saturatingSum(_ a: Int64, _ b: Int64) -> Int64 {
+        let (sum, overflow) = a.addingReportingOverflow(b)
+        return overflow ? .max : sum
     }
 
     private var finishedTotal: Int64 = 0
