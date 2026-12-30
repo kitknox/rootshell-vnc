@@ -2913,6 +2913,213 @@ final class TransportSessionScriptedTests: XCTestCase {
         await session.disconnect()
     }
 
+    func testQueuedSwitchSkipsIntermediateRenewalAtSameSize() async throws {
+        try await checkQueuedSwitch(intermediateWidth: 8, finalWidth: 4)
+    }
+
+    func testQueuedSwitchSkipsIntermediateRenewalAfterResize() async throws {
+        try await checkQueuedSwitch(intermediateWidth: 12, finalWidth: 4)
+    }
+
+    func testQueuedSwitchKeepsDeferredResizeForClassicAnswer() async throws {
+        try await checkQueuedSwitch(intermediateWidth: 12, finalWidth: 12, classic: true)
+    }
+
+    func testQueuedSwitchWaitsForLateAnswerBeforeRenewing() async throws {
+        try await checkQueuedSwitch(intermediateWidth: 12, finalWidth: 4, late: true)
+    }
+
+    private static func switchDisplays(
+        intermediateWidth: UInt16 = 12, finalWidth: UInt16 = 4
+    ) -> [AppleDisplayInfo] {
+        [
+            AppleDisplayInfo(displayIndex: 1, originX: 0, originY: 0,
+                             width: 8, height: 8, flags: 0),
+            AppleDisplayInfo(displayIndex: 2, originX: 8, originY: 0,
+                             width: UInt32(intermediateWidth), height: 8, flags: 0),
+            AppleDisplayInfo(displayIndex: 3, originX: 24, originY: 0,
+                             width: UInt32(finalWidth), height: 8, flags: 0),
+        ]
+    }
+
+    func testDeferredRefreshFailureReachesCallerAndReaderContinues() async throws {
+        let connection = ScriptedRFBConnection()
+        let (session, decoder) = try await Self.subscribedSession(connection)
+        defer { decoder.cancel() }
+        let before = await connection.sentBytes()
+        let pixels = Self.framebufferUpdate([(
+            Self.rectangleHeader(x: 0, y: 0, width: 1, height: 1, encoding: 0),
+            Data(repeating: 0, count: 4))])
+        await connection.enqueueServerBytes(pixels.dropLast(4))
+        let reading = await Self.waitUntil { await connection.hasPendingRead }
+        XCTAssertTrue(reading)
+        await connection.failNextSend()
+        let refresh = Task { try await session.requestFramebufferUpdate(incremental: false) }
+        let deferred = await Self.waitUntil { await session.hasDeferredAppleRefresh }
+        XCTAssertTrue(deferred)
+        await connection.enqueueServerBytes(pixels.suffix(4))
+        do {
+            try await refresh.value
+            XCTFail("The explicit caller must receive the deferred write error")
+        } catch VNCProtocolError.ioError { }
+
+        let layout = Self.layoutUpdate([Self.switchDisplays()[0]])
+        let reply = await Self.reply(to: layout, from: connection)
+        XCTAssertEqual(reply, Self.subscription(150, 8, 8))
+        let sent = await connection.sentBytes()
+        XCTAssertEqual(sent, before + reply)
+        await session.disconnect()
+    }
+
+    func testDeferredRefreshEndsOnCancellationAndDisconnect() async throws {
+        let connection = ScriptedRFBConnection()
+        let (session, decoder) = try await Self.subscribedSession(connection)
+        defer { decoder.cancel() }
+        // Leave the reader waiting for the rest of the framebuffer header.
+        await connection.enqueueServerBytes(Data([0]))
+        let reading = await Self.waitUntil { await connection.hasPendingRead }
+        XCTAssertTrue(reading)
+        let cancelled = Task { try await session.requestFramebufferUpdate(incremental: false) }
+        let deferred = await Self.waitUntil { await session.hasDeferredAppleRefresh }
+        XCTAssertTrue(deferred)
+        cancelled.cancel()
+        do {
+            try await cancelled.value
+            XCTFail("Cancellation should release the waiting caller")
+        } catch is CancellationError { }
+        let pending = await session.hasDeferredAppleRefresh
+        XCTAssertFalse(pending)
+
+        let remaining = Task { try await session.requestFramebufferUpdate(incremental: false) }
+        let queued = await Self.waitUntil { await session.hasDeferredAppleRefresh }
+        XCTAssertTrue(queued)
+        await session.disconnect()
+        do {
+            try await remaining.value
+            XCTFail("Disconnect should release the waiting caller")
+        } catch VNCProtocolError.connectionClosed { }
+    }
+
+    func testFailedSwitchAllowsRenewalsOnStaticDesktop() async throws {
+        let displays = Self.switchDisplays()
+        let connection = ScriptedRFBConnection()
+        let (session, decoder) = try await Self.subscribedSession(connection, displays: displays)
+        defer { decoder.cancel() }
+        let before = await connection.sentBytes()
+        await connection.holdSends()
+        await connection.failNextSend()
+        let safety = Task {
+            try await Task.sleep(for: .seconds(3))
+            await connection.releaseSends()
+        }
+        defer { safety.cancel() }
+        let selection = Task { try await session.selectAppleDisplay(displays[1]) }
+        let held = await Self.waitUntil { await connection.heldSendCount == 1 }
+        XCTAssertTrue(held)
+        let refresh = Task { try await session.requestFramebufferUpdate(incremental: false) }
+        let deferred = await Self.waitUntil { await session.hasDeferredAppleRefresh }
+        XCTAssertTrue(deferred)
+        await connection.releaseSends()
+        do {
+            _ = try await selection.value
+            XCTFail("The failed SetDisplay must be reported")
+        } catch VNCProtocolError.ioError { }
+
+        try await refresh.value
+        let renewal = Self.subscription(150, 8, 8)
+        let recovered = await connection.sentBytes()
+        XCTAssertEqual(recovered, before + renewal, "Drain the renewal deferred during the write")
+        try await session.requestFramebufferUpdate(incremental: false)
+        let sent = await connection.sentBytes()
+        XCTAssertEqual(sent, before + renewal + renewal)
+        await session.disconnect()
+    }
+
+    func testReselectingAdoptedDisplayImmediatelyRequestsItsFrame() async throws {
+        let displays = Self.switchDisplays()
+        let connection = ScriptedRFBConnection()
+        let adopted = LockedIntCounter()
+        let (session, decoder) = try await Self.subscribedSession(connection, displays: displays) {
+            if $0 == 2 { adopted.increment() }
+        }
+        defer { decoder.cancel() }
+        let before = await connection.sentBytes()
+        try await session.selectAppleDisplay(displays[1])
+        try await session.selectAppleDisplay(displays[2])
+        let timedOut = await Self.waitUntil { adopted.value == 1 }
+        XCTAssertTrue(timedOut)
+        let waiting = await connection.sentBytes()
+        XCTAssertEqual(waiting, before + Self.setDisplay(2))
+
+        try await session.selectAppleDisplay(displays[1])
+        let sent = await connection.sentBytes()
+        XCTAssertEqual(sent, waiting + Self.subscription(150, 12, 8)
+            + ClientMessage.framebufferUpdateRequest(
+                incremental: false, x: 0, y: 0, width: 12, height: 8).serialize())
+        await session.disconnect()
+    }
+
+    func testUnansweredFinalSwitchRenewsAtTimeoutWithNewSize() async throws {
+        let displays = Self.switchDisplays()
+        let connection = ScriptedRFBConnection()
+        let (session, decoder) = try await Self.subscribedSession(connection, displays: displays)
+        defer { decoder.cancel() }
+        let before = await connection.sentBytes()
+        try await session.selectAppleDisplay(displays[1])
+        try await session.requestFramebufferUpdate(incremental: false)
+        let expected = before + Self.setDisplay(2) + Self.subscription(150, 12, 8)
+            + ClientMessage.framebufferUpdateRequest(
+                incremental: false, x: 0, y: 0, width: 12, height: 8).serialize()
+        let renewed = await Self.waitUntil {
+            await connection.sentBytes().count >= expected.count
+        }
+        XCTAssertTrue(renewed)
+        let sent = await connection.sentBytes()
+        XCTAssertEqual(sent, expected)
+        await session.disconnect()
+    }
+
+    /// An echo to a type-9 for display 2 would be read after SetDisplay(3)
+    /// and mistaken for its answer. Only the final display needs a picture.
+    private func checkQueuedSwitch(
+        intermediateWidth: UInt16, finalWidth: UInt16,
+        classic: Bool = false, late: Bool = false
+    ) async throws {
+        let displays = Self.switchDisplays(
+            intermediateWidth: intermediateWidth, finalWidth: finalWidth)
+        let connection = ScriptedRFBConnection()
+        let (session, decoder) = try await Self.subscribedSession(connection, displays: displays)
+        defer { decoder.cancel() }
+        let layout = Self.layoutUpdate(displays)
+        let intermediate = Self.subscription(150, intermediateWidth, 8)
+        await connection.setOnSend { $0.starts(with: intermediate) ? layout : nil }
+        let before = await connection.sentBytes()
+        try await session.selectAppleDisplay(displays[1])
+        try await session.selectAppleDisplay(displays[2])
+        if late {
+            try await Task.sleep(for: TransportSession.appleDisplaySwitchAnswerTimeout + .milliseconds(200))
+            let waiting = await connection.sentBytes()
+            XCTAssertEqual(waiting, before + Self.setDisplay(2))
+        }
+        let switching = await Self.reply(to: layout, from: connection)
+        XCTAssertEqual(switching, Self.setDisplay(3), "Only the queued switch should be sent")
+        let sent = await connection.sentBytes()
+        XCTAssertEqual(sent, before + Self.setDisplay(2) + Self.setDisplay(3))
+
+        await connection.setOnSend(nil)
+        let answer = classic ? Self.framebufferUpdate(displays.map {
+            (Self.rectangleHeader(x: 0, y: 0, width: 0, height: 0,
+                                  encoding: Encoding.serverDisplayInfo.rawValue),
+             Self.appleDisplayInfoPayload($0))
+        }) : layout
+        let final = await Self.reply(to: answer, from: connection)
+        let expected = Self.subscription(150, finalWidth, 8)
+            + ClientMessage.framebufferUpdateRequest(
+                incremental: false, x: 0, y: 0, width: finalWidth, height: 8).serialize()
+        XCTAssertEqual(final, expected)
+        await session.disconnect()
+    }
+
     /// A server that answers a renewal with a DisplayInfo2 gets no endless loop.
     func testAppleStandardLimitsRenewalsAfterDisplayInfo2() async throws {
         let connection = ScriptedRFBConnection()
@@ -2923,8 +3130,7 @@ final class TransportSessionScriptedTests: XCTestCase {
             displayIndex: 1, originX: 0, originY: 0, width: 8, height: 8, flags: 1)])
         await connection.setOnSend { $0 == renewal ? layout : nil }
 
-        let sent = await Self.reply(
-            to: layout, from: connection, settling: .milliseconds(500))
+        let sent = await Self.reply(to: layout, from: connection)
         XCTAssertEqual(
             Self.occurrenceCount(of: renewal, in: sent),
             TransportSession.maxAppleAutoUpdateExtraRenewals)
@@ -2934,9 +3140,10 @@ final class TransportSessionScriptedTests: XCTestCase {
     /// A Standard session at 8 x 8 whose type-9 subscription is active, and the
     /// task that acknowledges its updates.
     private static func subscribedSession(
-        _ connection: ScriptedRFBConnection
+        _ connection: ScriptedRFBConnection, displays: [AppleDisplayInfo] = [],
+        onActiveDisplay: (@Sendable (UInt32) -> Void)? = nil
     ) async throws -> (TransportSession, Task<Void, Never>) {
-        await connection.enqueueServerBytes(refreshScript())
+        await connection.enqueueServerBytes(refreshScript(displays: displays))
         let session = TransportSession(
             host: "scripted.test", port: 5900, password: "",
             preferredEncodings: appleDCTEncodings,
@@ -2944,6 +3151,7 @@ final class TransportSessionScriptedTests: XCTestCase {
         // Updates with a display layout arrive on the event stream.
         let decoder = Task {
             for await event in session.events {
+                if case .appleActiveDisplay(let id) = event { onActiveDisplay?(id) }
                 if case .framebufferUpdate = event {
                     try? await session.finishFramebufferUpdate()
                 }
@@ -2955,8 +3163,6 @@ final class TransportSessionScriptedTests: XCTestCase {
             await connection.sentBytes().range(of: first) != nil
         }
         XCTAssertTrue(subscribed)
-        // The full request that follows the first subscription.
-        try await Task.sleep(for: .milliseconds(50))
         return (session, decoder)
     }
 
@@ -2987,16 +3193,14 @@ final class TransportSessionScriptedTests: XCTestCase {
         return framebufferUpdate(rects)
     }
 
-    /// What the client sends after `update`, long before a periodic renewal.
+    /// Wait for the reader to consume the update and any synchronous echoes.
     private static func reply(
-        to update: Data, from connection: ScriptedRFBConnection,
-        settling: Duration = .milliseconds(50)
+        to update: Data, from connection: ScriptedRFBConnection
     ) async -> Data {
         let before = await connection.sentBytes().count
         await connection.enqueueServerBytes(update)
-        let replied = await waitUntil { await connection.sentBytes().count > before }
-        XCTAssertTrue(replied)
-        try? await Task.sleep(for: settling)
+        let drained = await waitUntil { await connection.hasPendingRead }
+        XCTAssertTrue(drained)
         return Data(await connection.sentBytes().dropFirst(before))
     }
 
