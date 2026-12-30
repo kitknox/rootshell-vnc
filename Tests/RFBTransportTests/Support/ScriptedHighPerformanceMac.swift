@@ -16,6 +16,8 @@ final class ScriptedHighPerformanceMac: @unchecked Sendable {
     /// The client's answer to media message 1 (client command 0x1c).
     struct MediaConfiguration {
         var receiverFlags: UInt32
+        var hasAudioOffer: Bool
+        /// None in a configuration that stops the stream.
         var videoOffers: [Data]
         /// Server-to-viewer SRTP key of each video stream.
         var videoKeys: [Data]
@@ -76,6 +78,7 @@ final class ScriptedHighPerformanceMac: @unchecked Sendable {
         displayCount: Int = 1,
         requestsVirtualDisplays: Bool = true,
         bandwidth: AppleMediaBandwidthProfile = .full,
+        securityTypes: [SecurityType] = [.macAuthentication, .vncAuthentication],
         serverCommands: [UInt8] = [AppleServerCapabilities.displayConfigurationCommand]
     ) async {
         let sockets = MediaSockets()
@@ -90,20 +93,34 @@ final class ScriptedHighPerformanceMac: @unchecked Sendable {
             appleMediaBandwidthProfile: bandwidth,
             connection: connection,
             datagramProvider: { _, remotePort, _ in try sockets.open(port: remotePort) })
-        await connection.enqueueServerBytes(Self.login(serverCommands: serverCommands))
+        await connection.enqueueServerBytes(Self.login(
+            securityTypes: securityTypes, serverCommands: serverCommands))
     }
 
     deinit { sockets.closeAll() }
+
+    /// For a ``VNCSession``, which makes its own transport.
+    func openMediaSocket(port: UInt16) throws -> Int32 {
+        try sockets.open(port: port)
+    }
 
     // MARK: - Server side
 
     /// Media message 1: the ports and stream flags. The session answers with
     /// its media configuration, which this returns.
     func sendMediaMessageOne(hdr: Bool = false, displays: Int = 1) async throws -> MediaConfiguration {
-        let sentBefore = await connection.sentBytes().count
+        let count = await mediaConfigurations().count
+        await offerMedia(hdr: hdr, displays: displays)
+        let found = await mediaConfigurations(count: count + 1)
+        return try XCTUnwrap(
+            found.count > count ? found[count] : nil, "No media configuration from the session")
+    }
+
+    /// Media message 1 without waiting for an answer.
+    func offerMedia(hdr: Bool = false, displays: Int = 1) async {
         var body = Data(repeating: 0, count: 36)
-        body[1] = 1 // version
-        body[3] = 1 // message 1
+        body[1] = 1 // message 1
+        body[3] = 1 // version
         Self.store(Self.audioPort, in: &body, at: 8)
         body[13] = 1 // audio flags
         Self.store(Self.videoPort, in: &body, at: 14)
@@ -113,22 +130,26 @@ final class ScriptedHighPerformanceMac: @unchecked Sendable {
             body[25] = hdr ? 0x03 : 0x01
         }
         await connection.enqueueServerBytes(Self.avcUpdate(body))
-        let found = try await wait { try await self.mediaConfiguration(after: sentBefore) }
-        return try XCTUnwrap(found, "No media configuration from the session")
     }
 
     /// Media message 2: the server accepts the offers.
     func sendMediaMessageTwo(displays: Int = 1) async throws {
         let plist = try PropertyListSerialization.data(
             fromPropertyList: ["accepted": true], format: .binary, options: 0)
-        var body = Data(repeating: 0, count: 20)
-        body[1] = 1
-        body[3] = 2
+        var body = Data(repeating: 0, count: 18)
+        body[1] = 2 // message 2
+        body[3] = 2 // version
         for stream in 0...displays {
             Self.store(UInt16(plist.count), in: &body, at: 8 + 2 * stream)
             body.append(plist)
         }
         await connection.enqueueServerBytes(Self.avcUpdate(body))
+    }
+
+    /// The Mac's answer to a configuration without video, or to one it refuses.
+    func sendMediaError(code: UInt8 = 2) async {
+        await connection.enqueueServerBytes(Self.avcUpdate(
+            Data([0, 3, 0, 1, 0, 0, 0, 0, 0, 0, 0, code, 0, 0, 0, 0])))
     }
 
     /// One encrypted video packet on every stream, from new sources. This is
@@ -139,6 +160,26 @@ final class ScriptedHighPerformanceMac: @unchecked Sendable {
             let port = index == 0 ? Self.videoPort : Self.video2Port
             try sockets.send(
                 Self.protectedVideoPacket(ssrc: nextSSRC, key: key), port: port)
+        }
+    }
+
+    /// A picture that really decodes, on the first video stream: 128 x 128 gray
+    /// pixels, encoded by VideoToolbox.
+    func sendPicture(_ configuration: MediaConfiguration) throws {
+        let units = try [
+            "QAEMAf//AWAAAAMAsAAAAwAAAwA8FwJA",
+            "QgEBAWAAAAMAsAAAAwAAAwA8oBQgIHCPiBe5FkUv/Ln8T+iA",
+            "RAHAYLBopsg=",
+            "KAGvkf1g+4ZU2KRy/rCk6VM85tKAmbMMpAasjOIAABPQ",
+        ].map { try XCTUnwrap(Data(base64Encoded: $0)) }
+        nextSSRC += 1
+        for (index, unit) in units.enumerated() {
+            try sockets.send(
+                Self.protectedVideoPacket(
+                    ssrc: nextSSRC, key: configuration.videoKeys[0],
+                    sequence: UInt16(index + 1), isLast: index == units.count - 1,
+                    payload: [UInt8](unit)),
+                port: Self.videoPort)
         }
     }
 
@@ -163,6 +204,12 @@ final class ScriptedHighPerformanceMac: @unchecked Sendable {
         [Self.videoPort, Self.video2Port].enumerated().compactMap { index, port in
             sockets.takeFIR(port: port) ? index : nil
         }
+    }
+
+    /// Drain the media sockets and report how many reports were waiting. The
+    /// eight bytes that keep a NAT open do not count.
+    func takeMediaReports() -> Int {
+        [Self.audioPort, Self.videoPort].reduce(0) { $0 + sockets.takeReports(port: $1) }
     }
 
     /// Every display request (client command 29) so far, in order.
@@ -207,26 +254,44 @@ final class ScriptedHighPerformanceMac: @unchecked Sendable {
         return nil
     }
 
-    private func mediaConfiguration(after start: Int) async throws -> MediaConfiguration? {
-        let sent = Data([UInt8](await connection.sentBytes()).dropFirst(start))
+    /// Waits until the session has sent `count` media configurations.
+    func mediaConfigurations(count: Int) async -> [MediaConfiguration] {
+        await wait {
+            let configurations = await self.mediaConfigurations()
+            return configurations.count >= count ? configurations : nil
+        } ?? []
+    }
+
+    /// Every media configuration (client command 28) so far, in order.
+    func mediaConfigurations() async -> [MediaConfiguration] {
+        let sent = [UInt8](await connection.sentBytes())
         func word(_ offset: Int) -> Int { Int(sent[offset]) << 8 | Int(sent[offset + 1]) }
-        guard let index = sent.indices.first(where: {
-            $0 + 0x80 <= sent.count && sent[$0] == 0x1c && sent[$0 + 1] == 0
-                && word($0 + 4) == 3 && $0 + 4 + word($0 + 2) <= sent.count
-        }) else { return nil }
-        let audioLength = word(index + 10)
-        var offset = index + 0x80 + audioLength
-        var configuration = MediaConfiguration(
-            receiverFlags: UInt32(word(index + 6)) << 16 | UInt32(word(index + 8)),
-            videoOffers: [],
-            videoKeys: [])
-        for length in [word(index + 12), word(index + 14)] where length > 0 {
-            // Viewer-to-server key, server-to-viewer key, offer.
-            configuration.videoKeys.append(Data(sent[offset + 46..<offset + 92]))
-            configuration.videoOffers.append(Data(sent[offset + 92..<offset + 92 + length]))
-            offset += 92 + length
+        var found: [MediaConfiguration] = []
+        var index = 0
+        while index + 0x80 <= sent.count {
+            let end = index + 4 + word(index + 2)
+            guard sent[index] == 0x1c, sent[index + 1] == 0, word(index + 4) == 3,
+                  end >= index + 0x80, end <= sent.count else {
+                index += 1
+                continue
+            }
+            let audioLength = word(index + 10)
+            var offset = index + 0x80 + audioLength
+            var configuration = MediaConfiguration(
+                receiverFlags: UInt32(word(index + 6)) << 16 | UInt32(word(index + 8)),
+                hasAudioOffer: audioLength > 0,
+                videoOffers: [],
+                videoKeys: [])
+            for length in [word(index + 12), word(index + 14)] where length > 0 {
+                // Viewer-to-server key, server-to-viewer key, offer.
+                configuration.videoKeys.append(Data(sent[offset + 46..<offset + 92]))
+                configuration.videoOffers.append(Data(sent[offset + 92..<offset + 92 + length]))
+                offset += 92 + length
+            }
+            found.append(configuration)
+            index = end
         }
-        return configuration
+        return found
     }
 
     // MARK: - Wire format
@@ -238,9 +303,9 @@ final class ScriptedHighPerformanceMac: @unchecked Sendable {
 
     /// VNC password login, ServerInit with the command list, and the session
     /// question answered with "share the screen".
-    private static func login(serverCommands: [UInt8]) -> Data {
+    private static func login(securityTypes: [SecurityType], serverCommands: [UInt8]) -> Data {
         var data = ProtocolVersion.apple.wireBytes()
-        data.append(contentsOf: [1, SecurityType.vncAuthentication.rawValue])
+        data.append(contentsOf: [UInt8(securityTypes.count)] + securityTypes.map(\.rawValue))
         data.append(Data(repeating: 0x5a, count: 16)) // challenge
         data.append(contentsOf: [0, 0, 0, 0]) // login accepted
 
@@ -274,7 +339,10 @@ final class ScriptedHighPerformanceMac: @unchecked Sendable {
     }
 
     /// SRTP as in RFC 3711 with AES_256_CM_HMAC_SHA1_80, rollover counter 0.
-    private static func protectedVideoPacket(ssrc: UInt32, key: Data) -> Data {
+    private static func protectedVideoPacket(
+        ssrc: UInt32, key: Data, sequence: UInt16 = 1, isLast: Bool = true,
+        payload: [UInt8] = [0x02, 0x01, 0xd0, 0x80]
+    ) -> Data {
         let masterKey = [UInt8](key.prefix(32))
         let masterSalt = [UInt8](key.dropFirst(32).prefix(14))
         func derive(_ label: UInt8, _ length: Int) -> [UInt8] {
@@ -282,7 +350,6 @@ final class ScriptedHighPerformanceMac: @unchecked Sendable {
             counter[7] ^= label
             return aesCounter([UInt8](repeating: 0, count: length), key: masterKey, counter: counter)
         }
-        let sequence: UInt16 = 1
         var counter = derive(0x02, 14) + [0, 0]
         for (index, byte) in withUnsafeBytes(of: ssrc.bigEndian, Array.init).enumerated() {
             counter[4 + index] ^= byte
@@ -290,10 +357,11 @@ final class ScriptedHighPerformanceMac: @unchecked Sendable {
         counter[12] ^= UInt8(sequence >> 8)
         counter[13] ^= UInt8(sequence & 0xff)
 
-        var packet: [UInt8] = [0x80, 0x80 | 100, UInt8(sequence >> 8), UInt8(sequence & 0xff)]
+        var packet: [UInt8] = [
+            0x80, (isLast ? 0x80 : 0) | 100, UInt8(sequence >> 8), UInt8(sequence & 0xff)]
         packet += [0, 0, 0, 1] // timestamp
         packet += withUnsafeBytes(of: ssrc.bigEndian, Array.init)
-        packet += aesCounter([0x02, 0x01, 0xd0, 0x80], key: derive(0x00, 32), counter: counter)
+        packet += aesCounter(payload, key: derive(0x00, 32), counter: counter)
 
         let authenticationKey = derive(0x01, 20)
         let authenticated = packet + [0, 0, 0, 0] // rollover counter
@@ -351,6 +419,17 @@ private final class MediaSockets: @unchecked Sendable {
             if header.starts(with: [0x84, 0xce, 0, 4]) { found = true }
         }
         return found
+    }
+
+    func takeReports(port: UInt16) -> Int {
+        guard let descriptor = lock.withLock({ descriptors[port] }) else { return 0 }
+        var buffer = [UInt8](repeating: 0, count: 2048)
+        var count = 0
+        while true {
+            let received = Darwin.recv(descriptor, &buffer, buffer.count, MSG_DONTWAIT)
+            guard received > 0 else { return count }
+            if received > 8 { count += 1 }
+        }
     }
 
     func closeAll() {

@@ -76,6 +76,10 @@ actor ScriptedRFBConnection: RFBConnection {
         waiters.forEach { $0.resume() }
     }
 
+    var isClosed: Bool {
+        closed
+    }
+
     var heldSendCount: Int {
         heldSendWaiters.count
     }

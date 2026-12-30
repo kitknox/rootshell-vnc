@@ -302,6 +302,11 @@ public struct VNCConfiguration: Sendable {
     /// Off, video shows as soon as it decodes and audio trails slightly.
     public var syncVideoToRemoteAudio: Bool
 
+    /// Let ``VNCSession/setPictureUpdatesPaused(_:)`` stop the High Performance
+    /// stream too. A session that plays the Mac's sound is never paused: the
+    /// sound would stop with the picture.
+    public var pausesHighPerformanceMedia = false
+
     /// Whether an Apple Login Window or visually detected lock screen should
     /// offer to type the saved connection password. The user must still
     /// confirm the existing password-send dialog before any input is sent.

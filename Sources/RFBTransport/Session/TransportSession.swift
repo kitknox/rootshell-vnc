@@ -566,6 +566,7 @@ public actor TransportSession {
     private var requestedStandardStreamEncryption = false
     private var controlSendInFlight = false
     private var controlSendWaiters: [CheckedContinuation<Void, Never>] = []
+    var queuedControlSendCount: Int { controlSendWaiters.count }
     /// ServerInit, held back from the app until the first update after the
     /// SetEncryption burst settles whether the stream is encrypted.
     private var deferredServerInit: ServerInit?
@@ -640,6 +641,24 @@ public actor TransportSession {
     private var appleDisplaySwitchGeneration: UInt64 = 0
     private var sentAppleMediaAutoFrameUpdate = false
     private var appleMediaGenerationTracker = AppleMediaNegotiationGenerationTracker()
+    private(set) var appleMediaRequests = AppleMediaRequestQueue()
+    /// Where ``stopAppleMedia(generation:)`` and ``resumeAppleMedia()`` stand.
+    package enum AppleMediaPause: Sendable {
+        case off
+        /// The Mac was asked to stop. Its answer may still be on the way.
+        case stopped
+        /// The new configuration is not answered yet.
+        case resuming
+        /// It is answered, but no whole picture has decoded.
+        case awaitingPicture
+    }
+    package private(set) var appleMediaPause = AppleMediaPause.off
+    /// The newest message 1 we answered. A resume answers it again.
+    private var lastAppleMediaMessageOne: Data?
+    /// The newest one that came during a pause. The resume answers it instead.
+    private(set) var heldAppleMediaMessageOne: Data?
+    /// The Mac answered a stop as if it asked for a stream.
+    package private(set) var appleMediaIgnoredStop = false
     // The next display write can change the requested tile count before
     // the current media generation has been replaced.
     private var negotiatedMediaTilesPerFrame = 1
@@ -2243,7 +2262,9 @@ public actor TransportSession {
                         + "until initial Apple media negotiation completes")
                 return .appleVirtualDisplay
             }
-            if changingVirtualDisplay {
+            // A resumed stream can need two generations, and a display request
+            // must not take the second one for its own.
+            if changingVirtualDisplay || appleMediaPause != .off {
                 log.info(
                     "Coalescing virtual display \(pixelWidth)x\(pixelHeight) "
                         + "while media reconfiguration is in flight")
@@ -3641,7 +3662,7 @@ public actor TransportSession {
                 } else if value == 1110 {
                     try await sendAppleMediaInitialSetDisplayIfNeeded()
                     try await sendAppleMediaAutoFrameUpdateIfNeeded()
-                    try await sendAppleMediaServerConfigurationIfNeeded()
+                    try await sendAppleMediaServerConfigurationIfRequested()
                 }
                 pixelData = payload
 
@@ -4510,13 +4531,19 @@ public actor TransportSession {
                 "Apple AVC message 2 accepted offer lengths "
                     + "audio=\(lengths[0]) video=\(lengths[1]) video2=\(lengths[2])")
         }
+        let answersStream = appleMediaRequests.pending.contains(.stream)
+        if !appleMediaRequests.finishWithMessageTwo() {
+            appleMediaIgnoredStop = true
+            log.warning("The Mac did not stop the media stream when asked")
+        }
         _ = appleMediaGenerationTracker.finishMessageTwo()
-        guard !sentAppleMediaPostAnswerViewerInfo else { return }
-        let viewerInfo = appleMediaStreamConfiguration(localPort: appleMediaConfigurationUDPPort())
-        try await sendAppleMediaControlPayload(viewerInfo)
-        sentAppleMediaPostAnswerViewerInfo = true
-        log.debug("Sent Apple media post-answer viewer info length=\(viewerInfo.count)")
-
+        if !sentAppleMediaPostAnswerViewerInfo {
+            let viewerInfo = appleMediaStreamConfiguration(localPort: appleMediaConfigurationUDPPort())
+            try await sendAppleMediaControlPayload(viewerInfo)
+            sentAppleMediaPostAnswerViewerInfo = true
+            log.debug("Sent Apple media post-answer viewer info length=\(viewerInfo.count)")
+        }
+        if answersStream { try await finishAppleMediaResumeRequest() }
     }
 
     private func applyStagedVirtualDisplayAfterInitialVideo() async {
@@ -4544,7 +4571,7 @@ public actor TransportSession {
     }
 
     private func applyQueuedVirtualDisplayAfterMediaReady() async {
-        guard !changingVirtualDisplay,
+        guard !changingVirtualDisplay, appleMediaPause == .off,
               let pendingRemoteDisplaySize,
               pendingRemoteDisplaySize != lastSentRemoteDisplaySize else { return }
         do {
@@ -4644,7 +4671,7 @@ public actor TransportSession {
         } else if control.encoding == 0x456 {
             try await sendAppleMediaInitialSetDisplayIfNeeded()
             try await sendAppleMediaAutoFrameUpdateIfNeeded()
-            try await sendAppleMediaServerConfigurationIfNeeded()
+            try await sendAppleMediaServerConfigurationIfRequested()
         }
         return true
     }
@@ -6648,7 +6675,7 @@ public actor TransportSession {
                 case 1110:
                     try await sendAppleMediaInitialSetDisplayIfNeeded()
                     try await sendAppleMediaAutoFrameUpdateIfNeeded()
-                    try await sendAppleMediaServerConfigurationIfNeeded()
+                    try await sendAppleMediaServerConfigurationIfRequested()
                 default:
                     break
                 }
@@ -7558,6 +7585,13 @@ public actor TransportSession {
         }
     }
 
+    /// Record 0x456 asks for the configuration too. A resume writes its own once
+    /// the media sockets are open.
+    private func sendAppleMediaServerConfigurationIfRequested() async throws {
+        guard appleMediaPause == .off else { return }
+        try await sendAppleMediaServerConfigurationIfNeeded()
+    }
+
     private func sendAppleMediaServerConfigurationIfNeeded() async throws {
         guard !appleMediaInUse, !sentAppleMediaServerConfiguration else { return }
 
@@ -7566,8 +7600,17 @@ public actor TransportSession {
             appleMediaRateController = makeAppleMediaRateController()
         }
         rebuildAppleMediaSRTPContexts()
-        try await sendAppleMediaControlPayload(configuration)
+        // Before the write: the answer can arrive, and even start the next
+        // generation, while this call is still suspended.
         sentAppleMediaServerConfiguration = true
+        appleMediaRequests.append(.stream)
+        do {
+            try await sendAppleMediaControlPayload(configuration)
+        } catch {
+            sentAppleMediaServerConfiguration = false
+            appleMediaRequests.removeLast(.stream)
+            throw error
+        }
         log.debug("Sent Apple media server configuration message length=\(configuration.count)")
     }
 
@@ -7797,10 +7840,10 @@ public actor TransportSession {
     /// Detect the server's AVC media message (`0x3f2` pseudo-rectangle) inside a
     /// decrypted ComCryption payload. Message type 1 carries the server's per-
     /// stream UDP ports; when present we (re)open the media UDP sockets to those
-    /// ports. Returns true if a type-1 message was consumed.
+    /// ports. Type 3 is an error. Returns true if either was consumed.
     private func handleAppleAVCServerMediaMessageIfPresent(_ payload: Data) async throws -> Bool {
         guard let message = findAppleAVCMediaMessage(in: payload) else { return false }
-        guard message.messageType == 1 else { return false }
+        guard message.messageType == 1 || message.messageType == 3 else { return false }
         if virtualDisplayReleaseRequested {
             finishVirtualDisplayRelease(confirmed: true)
             return true
@@ -7821,13 +7864,48 @@ public actor TransportSession {
         }
         guard !appleMediaInUse else { return true }
 
+        // Until a resume has its answer, only the resume may start a stream.
+        let isPaused = appleMediaPause == .stopped || appleMediaPause == .resuming
+        if message.messageType == 3 {
+            if try await finishAppleMediaRequest(withError: message.body) { return true }
+            log.warning("Apple media error: \(hexDump(message.body.prefix(16)))")
+            // Nobody asked: the server lost its stream (wayshare does this).
+            // Begin a generation that gets no video. Its watchdog reconnects,
+            // with a fresh rate estimate and the tile count that fits.
+        } else if isPaused, !appleMediaServerPorts(from: message.body).isEmpty {
+            log.info("Holding a media offer until the stream resumes")
+            heldAppleMediaMessageOne = message.body
+        }
+        if !isPaused { try await answerAppleMediaMessageOne(message.body) }
+        return true
+    }
+
+    /// Returns false if no request of ours was open.
+    private func finishAppleMediaRequest(withError body: Data) async throws -> Bool {
+        switch appleMediaRequests.finishWithError() {
+        case .stop:
+            log.info("The Mac stopped the media stream")
+            if appleMediaPause == .stopped { stopAppleMediaFeedback() }
+        case .stream:
+            log.warning("The Mac refused a media configuration: \(hexDump(body.prefix(16)))")
+            // A newer configuration keeps the negotiation open.
+            guard !appleMediaRequests.pending.contains(.stream) else { return true }
+            _ = appleMediaGenerationTracker.finishMessageTwo()
+            try await finishAppleMediaResumeRequest()
+        case nil:
+            return false
+        }
+        return true
+    }
+
+    private func answerAppleMediaMessageOne(_ body: Data) async throws {
         // No 1103 offer preceded this: password-only Macs and servers that
         // skip the 1103 exchange (wayshare) enter High Performance here.
         let entersThroughMessageOne = !acceptedAppleMediaStream
 
         guard let transition = appleMediaGenerationTracker.beginMessageOne() else {
             log.warning("Ignoring duplicate AVC media message 1 while its answer is pending")
-            return true
+            return
         }
         beginAppleMediaGeneration(transition)
 
@@ -7846,18 +7924,19 @@ public actor TransportSession {
 
         // Each message 1 says whether its video is HDR. A body without the
         // known layout falls back to what the viewer asked for.
-        appleMediaHDRStreams = appleMediaServerHDRStreams(from: message.body)
+        appleMediaHDRStreams = appleMediaServerHDRStreams(from: body)
             ?? [virtualDisplayHDR]
 
-        let ports = configuredAppleMediaPortOverride() ?? appleMediaServerPorts(from: message.body)
+        let ports = configuredAppleMediaPortOverride() ?? appleMediaServerPorts(from: body)
         guard !ports.isEmpty else {
-            log.debug("Server AVC media type-1 had no usable UDP ports (body=\(message.body.count) bytes)")
-            return true
+            log.debug("Server AVC media type-1 had no usable UDP ports (body=\(body.count) bytes)")
+            return
         }
+        lastAppleMediaMessageOne = body
 
         let bindings = ports.map { AppleMediaUDPBinding(localPort: $0, remotePort: $0) }
         log.debug("Server AVC media type-1 offered UDP ports \(ports); opening symmetric sockets"
-            + " body=\(hexDump(message.body.prefix(64)))")
+            + " body=\(hexDump(body.prefix(64)))")
         await openAppleMediaUDPOrReportUnavailable(bindings: bindings)
 
         if entersThroughMessageOne {
@@ -7876,7 +7955,7 @@ public actor TransportSession {
                 width: UInt32(fbWidth),
                 height: UInt32(fbHeight),
                 frameRate: UInt32(clamping: requestedFrameRate),
-                rawPayload: message.body,
+                rawPayload: body,
                 messageVersion: 1,
                 messageType: 1,
                 audioStreamUDPPort: audioPort,
@@ -7895,7 +7974,138 @@ public actor TransportSession {
         // waiting for this response. Keep the 0x456 call site as an idempotent
         // compatibility path; this call owns the actual negotiation response.
         try await sendAppleMediaServerConfigurationIfNeeded()
+    }
+
+    // MARK: - Stopping the media stream
+
+    /// Stop the Mac's video and sound while nothing shows them. The connection
+    /// and input stay. The protocol has no message for this: a configuration
+    /// makes the Mac end the running stream first, and one without video gives
+    /// it nothing to start. The Mac answers it with an error.
+    ///
+    /// `generation` is the one that shows a picture, counted from 1 on this
+    /// connection. Check ``appleMediaPause`` afterwards: a stream that is just
+    /// starting, or a server that is not a Mac, is left alone.
+    package func stopAppleMedia(generation: UInt64) async throws {
+        guard canStopAppleMedia(generation: generation) else { return }
+        var isStop = false
+        do {
+            try await sendAppleMediaControlPayload { [self] in
+                // Earlier writes went first: a new offer may have arrived, or
+                // another call has stopped the stream.
+                guard canStopAppleMedia(generation: generation) else { throw CancellationError() }
+                let message = try appleMediaStopMessage()
+                isStop = true
+                appleMediaPause = .stopped
+                appleMediaRequests.append(.stop)
+                return message
+            }
+        } catch where isStop {
+            throw await endConnection(afterFailedMediaRequest: error)
+        }
+        log.info("Asked the Mac to stop the media stream")
+    }
+
+    /// Start the stream again, without waiting for the answer to the stop.
+    package func resumeAppleMedia() async throws {
+        guard appleMediaPause == .stopped else { return }
+        appleMediaPause = .resuming
+        do {
+            try await requestResumedAppleMedia()
+        } catch {
+            throw await endConnection(afterFailedMediaRequest: error)
+        }
+    }
+
+    /// A part of the message may have gone out, so nobody can tell what the
+    /// Mac does now. A new connection starts with a picture.
+    private func endConnection(afterFailedMediaRequest error: Error) async -> VNCProtocolError {
+        let failure = (error as? VNCProtocolError) ?? .ioError(error.localizedDescription)
+        await terminateUnexpectedConnection(failure, origin: "media-pause")
+        return failure
+    }
+
+    private func requestResumedAppleMedia() async throws {
+        // The Mac's display may have fallen asleep, and then the new stream
+        // has sound but no video. SetEncodings wakes it.
+        try await sendAppleMediaControlPayload(
+            ClientMessage.setEncodings(appleMediaPostAcceptEncodings()).serialize())
+        // The stop before it may have failed and ended the connection.
+        guard !terminalDisconnectHandled else { throw VNCProtocolError.connectionClosed }
+        // A NAT may have dropped the flow while the app was suspended.
+        for channel in udpChannels {
+            try? await channel.send(Self.appleMediaUDPKeepaliveDatagram)
+        }
+        guard let messageOne = heldAppleMediaMessageOne ?? lastAppleMediaMessageOne else { return }
+        heldAppleMediaMessageOne = nil
+        try await answerAppleMediaMessageOne(messageOne)
+    }
+
+    /// Every tile of `generation` has decoded. Returns true if that completes
+    /// a resume. The picture comes over UDP and can overtake the Mac's answer.
+    /// Then this returns false, and the caller has to try again.
+    package func noteAppleMediaDecoded(generation: UInt64) async -> Bool {
+        guard appleMediaPause == .awaitingPicture,
+              generation == appleMediaGenerationTracker.generation,
+              !appleMediaGenerationTracker.isAwaitingAnswer else { return false }
+        appleMediaPause = .off
+        await applyQueuedVirtualDisplayAfterMediaReady()
         return true
+    }
+
+    /// Only a Mac is known to stop, and only Macs offer security type 33.
+    private func canStopAppleMedia(generation: UInt64) -> Bool {
+        requestAppleMediaStream && acceptedAppleMediaStream && !appleMediaInUse
+            && !disconnectRequested && !isDisconnecting && !terminalDisconnectHandled
+            && stateMachine.offeredSecurityTypes.contains(.macAuthentication)
+            && requestedDisplayCount == 1 && isAppleRemoteDisplayResizeSettled
+            && appleMediaPause == .off && lastAppleMediaMessageOne != nil
+            && appleMediaRequests.pending.isEmpty
+            && !appleMediaGenerationTracker.isAwaitingAnswer
+            && appleMediaGenerationTracker.generation == generation
+    }
+
+    /// The Mac answered the resumed stream. A message 1 that came meanwhile
+    /// describes a newer one.
+    private func finishAppleMediaResumeRequest() async throws {
+        guard appleMediaPause == .resuming else { return }
+        appleMediaPause = .awaitingPicture
+        guard let messageOne = heldAppleMediaMessageOne else { return }
+        heldAppleMediaMessageOne = nil
+        try await answerAppleMediaMessageOne(messageOne)
+    }
+
+    /// A media configuration with the audio offer the Mac insists on and no
+    /// video offer. Its keys are never used, and those of the running stream
+    /// stay as they are.
+    private func appleMediaStopMessage() throws -> Data {
+        let audioOffer = try appleAVCMediaStreamOffer(mode: 8).data
+        var message = Data(count: 0x80)
+        message[0] = 0x1c
+        writeUInt16BE(UInt16(0x80 + audioOffer.count + 92 - 4), into: &message, at: 2)
+        writeUInt16BE(3, into: &message, at: 4)
+        writeUInt32BE(
+            appleMediaReceiverFlags(
+                displayCount: appleMediaDisplayCount,
+                supports60FPS: requestedFrameRate >= 60,
+                sendsCursor: serverRendersCursor),
+            into: &message, at: 6)
+        writeUInt16BE(UInt16(audioOffer.count), into: &message, at: 10)
+        message.replaceSubrange(0x14..<0x24, with: UUID().bytes)
+        message.replaceSubrange(0x24..<0x80, with: try randomBytes(count: 92))
+        message.append(audioOffer)
+        // The video keys keep their place without an offer.
+        message.append(try randomBytes(count: 92))
+        return message
+    }
+
+    /// The periodic reports about a stream that has ended. Both loops start
+    /// again with the first packet of the next one.
+    private func stopAppleMediaFeedback() {
+        appleRCTLFeedbackTask?.cancel()
+        appleRCTLFeedbackTask = nil
+        appleMediaAudioRTCPTask?.cancel()
+        appleMediaAudioRTCPTask = nil
     }
 
     /// Begin one message-1/answer media cycle. All fields reset here are
@@ -7989,7 +8199,9 @@ public actor TransportSession {
         }
     }
 
-    /// Locate a `0x3f2` AVC media pseudo-rectangle body inside a payload.
+    /// Locate a `0x3f2` AVC media pseudo-rectangle body inside a payload. The
+    /// body starts with the message type and its version. They are equal in
+    /// messages 1 and 2; an error is type 3, version 1.
     private nonisolated func findAppleAVCMediaMessage(in payload: Data) -> (messageType: UInt16, body: Data)? {
         let marker = Data([0x00, 0x00, 0x03, 0xf2])
         guard let markerRange = payload.range(of: marker) else { return nil }
@@ -8000,7 +8212,7 @@ public actor TransportSession {
         let bodyEnd = bodyStart + bodyLength
         guard bodyLength >= 4, bodyEnd <= payload.endIndex else { return nil }
         let body = Data(payload[bodyStart..<bodyEnd])
-        let messageType = UInt16(body[body.startIndex + 2]) << 8 | UInt16(body[body.startIndex + 3])
+        let messageType = UInt16(body[body.startIndex]) << 8 | UInt16(body[body.startIndex + 1])
         return (messageType, body)
     }
 
@@ -9464,7 +9676,7 @@ public actor TransportSession {
     /// Sharing sends this timer-driven feedback every 50 ms while media is
     /// active. Keep the diagnostic override for controlled wire experiments.
     private func startAppleRCTLFeedbackLoop() {
-        guard appleRCTLFeedbackTask == nil else { return }
+        guard appleRCTLFeedbackTask == nil, appleMediaPause != .stopped else { return }
         guard rctlEnabled else { return }
         let intervalMilliseconds = max(
             50,
@@ -9704,7 +9916,7 @@ public actor TransportSession {
     }
 
     private func startAppleMediaAudioRTCPFeedbackLoop() {
-        guard appleMediaAudioRTCPTask == nil else { return }
+        guard appleMediaAudioRTCPTask == nil, appleMediaPause != .stopped else { return }
         appleMediaAudioRTCPTask = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(1))
