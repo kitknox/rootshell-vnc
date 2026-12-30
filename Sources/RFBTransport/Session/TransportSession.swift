@@ -502,6 +502,20 @@ public actor TransportSession {
     private var pendingAppleDCTInitialFullFrameRequest = false
     private var pendingAppleClassicAutoUpdateActivation = false
     private var appleAutoUpdateActive = false
+    /// macOS 27.3 stops sending pictures after DisplayInfo2 even at an
+    /// unchanged size (unlock or wake). Only these extra renewals are capped.
+    private enum AppleAutoUpdateRenewal {
+        case layout, refresh, required
+    }
+    private var pendingAppleAutoUpdateRenewal: AppleAutoUpdateRenewal?
+    /// Explicit and periodic refreshes keep their own error handling even
+    /// when a framebuffer read or display switch delays the write.
+    private var appleRefreshWaiters: [UUID: CheckedContinuation<Void, Error>] = [:]
+    var hasDeferredAppleRefresh: Bool { !appleRefreshWaiters.isEmpty }
+    /// Renewals for a DisplayInfo2 since the last periodic one. The limit
+    /// keeps a server that answers each with a DisplayInfo2 out of a loop.
+    private var appleAutoUpdateExtraRenewals = 0
+    static let maxAppleAutoUpdateExtraRenewals = 10
     private var appleAutoUpdateRefreshTask: Task<Void, Never>?
     /// The shortest time between two updates that the server is asked for in
     /// the type-9 subscription of Standard mode; 0 is as fast as it can.
@@ -1867,7 +1881,7 @@ public actor TransportSession {
             // can make the server enqueue a second reference frame. Renewing
             // the subscription requests current geometry without creating a
             // parallel polling loop.
-            try await sendAppleAutoFrameUpdate()
+            try await requestAppleAutoUpdateRefresh()
             return
         }
         try await sendOneShotFramebufferUpdateRequest(incremental: incremental)
@@ -2251,6 +2265,7 @@ public actor TransportSession {
         // First: a key arriving during the display release must not let a
         // pending connect() succeed. The read loop stays up for that reply.
         disconnectRequested = true
+        failDeferredAppleRefreshes(VNCProtocolError.connectionClosed)
         fullRefresh = nil
         streamScaleTimeout?.cancel()
         abandonStreamKeyNegotiation(throwing: CancellationError())
@@ -3207,6 +3222,7 @@ public actor TransportSession {
     ) async {
         guard !isDisconnecting, !terminalDisconnectHandled else { return }
         terminalDisconnectHandled = true
+        failDeferredAppleRefreshes(error)
         fullRefresh = nil
         streamScaleTimeout?.cancel()
         // Only the task that starts teardown publishes the cause. Closing TCP
@@ -3534,6 +3550,9 @@ public actor TransportSession {
                 if acceptedAppleMediaStream {
                     try await handleAppleMediaDisplayInfo2(payload)
                 } else {
+                    if appleAutoUpdateActive, pendingAppleAutoUpdateRenewal == nil {
+                        pendingAppleAutoUpdateRenewal = .layout
+                    }
                     emitAppleRemoteSessionState(
                         from: payload,
                         source: "standard RFB 1105")
@@ -3647,11 +3666,6 @@ public actor TransportSession {
         if let resize = pendingResize, isCurrentResize(resize) {
             usesDeferredAppleDisplayLayout = false
             try await acceptFramebufferResize(width: resize.width, height: resize.height)
-            if fullFramebufferRequestPending, appleAutoUpdateActive {
-                // As at bootstrap: the renewed subscription only covers
-                // changes, so one type-3 request fills the new display.
-                try await sendOneShotFramebufferUpdateRequest(incremental: false)
-            }
         }
 
         if let completeAppleDisplayLayout,
@@ -3789,6 +3803,7 @@ public actor TransportSession {
             await adoptUnansweredAppleDisplaySwitch()
         }
         try await followPreferredAppleDisplayIfNeeded()
+        try await flushAppleAutoUpdatesIfReady()
         if streamScaling.resolution == .automatic,
            pendingResize == nil, appleDisplaySwitch == nil,
            rectsWithData.contains(where: { $0.0.encoding.isFramebufferContent }),
@@ -4922,6 +4937,12 @@ public actor TransportSession {
     private func requestAppleDisplay(_ display: AppleDisplayInfo) async throws {
         guard canSwitchAppleDisplay(to: display) else { return }
         if let switching = appleDisplaySwitch {
+            if switching.adopted, display.displayIndex == switching.display.displayIndex {
+                // Reselecting the adopted display cancels the queued choice.
+                // Keep waiting for a late answer, but fetch this picture now.
+                try await flushAppleAutoUpdatesIfReady()
+                return
+            }
             log.info(
                 "Will show Apple display ID \(preferredAppleDisplayID ?? display.displayIndex) "
                     + "after the switch to \(switching.display.displayIndex)")
@@ -4959,6 +4980,13 @@ public actor TransportSession {
         } catch {
             if appleDisplaySwitch?.generation == generation {
                 appleDisplaySwitch = nil
+                // A renewal may have arrived while SetDisplay was writing.
+                // A static desktop need not send another update to release it.
+                do {
+                    try await flushAppleAutoUpdatesIfReady()
+                } catch {
+                    logAppleAutoUpdateRefreshFailure(error)
+                }
             }
             throw error
         }
@@ -5002,6 +5030,7 @@ public actor TransportSession {
         log.info(
             "No late answer for Apple display ID \(switching.display.displayIndex)")
         try? await followPreferredAppleDisplayIfNeeded()
+        try? await flushAppleAutoUpdatesIfReady()
     }
 
     /// No display list came after SetDisplay: switch anyway, as before
@@ -5043,20 +5072,14 @@ public actor TransportSession {
                     encoding: .desktopSize),
                 Data())]))
         }
-        fullFramebufferRequestPending = false
         do {
-            try await sendClientPayload { [self] in
-                var payload = Data()
-                if appleAutoUpdateActive {
-                    payload.append(appleAutoFrameUpdateMessage(
-                        intervalMilliseconds: subscriptionIntervalMilliseconds))
-                }
-                payload.append(ClientMessage.framebufferUpdateRequest(
-                    incremental: false,
-                    x: 0, y: 0, width: width, height: height).serialize())
-                return payload
+            if appleAutoUpdateActive {
+                pendingAppleAutoUpdateRenewal = .required
+                fullFramebufferRequestPending = true
+                try await flushAppleAutoUpdatesIfReady()
+            } else {
+                try await sendOneShotFramebufferUpdateRequest(incremental: false)
             }
-            framebufferRequestSentNanos = DispatchTime.now().uptimeNanoseconds
         } catch {
             log.warning("Could not ask for the new display: \(error.localizedDescription)")
         }
@@ -5076,31 +5099,27 @@ public actor TransportSession {
         try await requestAppleDisplay(display)
     }
 
-    /// Show the chosen display once nothing else is on its way: a choice
-    /// made during a switch, or a chosen display that was not attached when
-    /// the session picked another and that the Mac announces now. A switch
-    /// whose display went away asks for the first display instead.
-    private func followPreferredAppleDisplayIfNeeded() async throws {
-        guard appleDisplaySwitch == nil, streamScaling.pendingHalfSize == nil,
+    /// A choice made during a switch, or a preferred display now attached.
+    /// Also check during the late-answer grace period, when we cannot yet
+    /// send SetDisplay but should avoid requesting the intermediate picture.
+    private var nextAppleDisplay: AppleDisplayInfo? {
+        guard streamScaling.pendingHalfSize == nil,
               !followsSoleAppleDisplay,
-              let activeID = activeAppleDisplayID else { return }
+              let activeID = activeAppleDisplayID else { return nil }
         if let preferredID = preferredAppleDisplayID,
            preferredID != activeID,
            let display = knownAppleDisplayLayout.first(where: {
-               $0.displayIndex == preferredID
+               $0.displayIndex == preferredID && canSwitchAppleDisplay(to: $0)
            }) {
-            log.info(
-                "Following the chosen Apple display ID \(preferredID) "
-                    + "from \(activeID)")
-            try await requestAppleDisplay(display)
-        } else if replacesGoneAppleDisplay {
-            replacesGoneAppleDisplay = false
-            guard let display = knownAppleDisplayLayout.first(where: {
-                canSwitchAppleDisplay(to: $0)
-            }) else { return }
-            log.info("Asking for the first Apple display ID \(display.displayIndex)")
-            try await requestAppleDisplay(display)
+            return display
         }
+        guard replacesGoneAppleDisplay else { return nil }
+        return knownAppleDisplayLayout.first { canSwitchAppleDisplay(to: $0) }
+    }
+
+    private func followPreferredAppleDisplayIfNeeded() async throws {
+        guard appleDisplaySwitch == nil, let display = nextAppleDisplay else { return }
+        try await requestAppleDisplay(display)
     }
 
     /// The server's first display layout after SetDisplay: what follows shows
@@ -5139,6 +5158,7 @@ public actor TransportSession {
             x: 0, y: 0, width: width, height: height,
             encoding: .desktopSize)
         fullFramebufferRequestPending = true
+        if appleAutoUpdateActive { pendingAppleAutoUpdateRenewal = .required }
         noteActiveAppleDisplay(display.displayIndex)
         log.info(
             "Switched to Apple display ID \(display.displayIndex): "
@@ -5259,9 +5279,93 @@ public actor TransportSession {
         guard appleDCTRequested || appleClassicAutoUpdateRequested,
               stateMachine.negotiatedVersion?.isApple == true else { return }
         try await sendClientPayload { [self] in
-            appleAutoFrameUpdateMessage(intervalMilliseconds: subscriptionIntervalMilliseconds)
+            pendingAppleAutoUpdateRenewal = nil
+            return appleAutoFrameUpdateMessage(
+                intervalMilliseconds: subscriptionIntervalMilliseconds)
         }
         framebufferRequestSentNanos = DispatchTime.now().uptimeNanoseconds
+    }
+
+    /// A type-9 can itself elicit a display list. Sending one just before a
+    /// queued SetDisplay would let that list confirm the wrong switch. Commit
+    /// each resize for decoding, but subscribe and fetch a base only once the
+    /// last choice settles.
+    private func readyAppleAutoUpdateRenewal(requested: Bool) -> AppleAutoUpdateRenewal? {
+        guard appleAutoUpdateActive,
+              !readingFramebufferUpdate, !disconnectRequested, !terminalDisconnectHandled
+        else { return nil }
+        // A preference alone can outlive a failed SetDisplay. Only a live
+        // switch can still produce an answer or a timeout to resume updates.
+        if let switching = appleDisplaySwitch {
+            guard switching.adopted, nextAppleDisplay == nil else { return nil }
+        }
+        if pendingAppleAutoUpdateRenewal == .required { return .required }
+        if requested || hasDeferredAppleRefresh { return .refresh }
+        guard pendingAppleAutoUpdateRenewal == .layout,
+              appleAutoUpdateExtraRenewals < Self.maxAppleAutoUpdateExtraRenewals else { return nil }
+        return .layout
+    }
+
+    private func requestAppleAutoUpdateRefresh() async throws {
+        try Task.checkCancellation()
+        if try await flushAppleAutoUpdatesIfReady(requested: true) { return }
+        guard !disconnectRequested, !terminalDisconnectHandled else {
+            throw VNCProtocolError.connectionClosed
+        }
+        let id = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                appleRefreshWaiters[id] = continuation
+            }
+        } onCancel: {
+            Task { await self.cancelAppleRefresh(id) }
+        }
+    }
+
+    private func cancelAppleRefresh(_ id: UUID) {
+        appleRefreshWaiters.removeValue(forKey: id)?.resume(throwing: CancellationError())
+    }
+
+    private func failDeferredAppleRefreshes(_ error: Error) {
+        for waiter in appleRefreshWaiters.values { waiter.resume(throwing: error) }
+        appleRefreshWaiters.removeAll()
+    }
+
+    @discardableResult
+    private func flushAppleAutoUpdatesIfReady(requested: Bool = false) async throws -> Bool {
+        guard readyAppleAutoUpdateRenewal(requested: requested) != nil else { return false }
+        var sent: AppleAutoUpdateRenewal?
+        var waiters: [UUID: CheckedContinuation<Void, Error>] = [:]
+        do {
+            try await sendClientPayload { [self] in
+                // A switch may have started while waiting for an earlier write.
+                guard let renewal = readyAppleAutoUpdateRenewal(requested: requested) else {
+                    return Data()
+                }
+                sent = renewal
+                swap(&waiters, &appleRefreshWaiters)
+                if renewal == .layout { appleAutoUpdateExtraRenewals += 1 }
+                pendingAppleAutoUpdateRenewal = nil
+                var payload = appleAutoFrameUpdateMessage(
+                    intervalMilliseconds: subscriptionIntervalMilliseconds)
+                // Keep the base request and the subscription in one write.
+                if fullFramebufferRequestPending {
+                    fullFramebufferRequestPending = false
+                    payload.append(ClientMessage.framebufferUpdateRequest(
+                        incremental: false, x: 0, y: 0, width: fbWidth, height: fbHeight).serialize())
+                }
+                framebufferRequestSentNanos = DispatchTime.now().uptimeNanoseconds
+                return payload
+            }
+        } catch {
+            for waiter in waiters.values { waiter.resume(throwing: error) }
+            // A deferred refresh belongs to its callers, not the read loop.
+            // The control channel already terminates on encrypted write failure.
+            if sent == .refresh, !requested, !waiters.isEmpty { return false }
+            throw error
+        }
+        for waiter in waiters.values { waiter.resume() }
+        return sent != nil
     }
 
     private func startAppleAutoUpdateRefreshTask() {
@@ -5283,8 +5387,9 @@ public actor TransportSession {
     }
 
     private func refreshAppleAutoUpdate() async throws {
+        appleAutoUpdateExtraRenewals = 0
         guard appleAutoUpdateActive, !framebufferUpdatesPaused, !isDisconnecting else { return }
-        try await sendAppleAutoFrameUpdate()
+        try await requestAppleAutoUpdateRefresh()
     }
 
     private func logAppleAutoUpdateRefreshFailure(_ error: Error) {
@@ -5351,8 +5456,7 @@ public actor TransportSession {
         }
 
         if appleAutoUpdateActive {
-            try await sendAppleAutoFrameUpdate()
-            log.debug("Updated Apple DCT frame subscription to \(width)x\(height)")
+            pendingAppleAutoUpdateRenewal = .required
         }
 
         guard acceptedAppleMediaStream, sentAppleMediaAutoFrameUpdate else { return }
