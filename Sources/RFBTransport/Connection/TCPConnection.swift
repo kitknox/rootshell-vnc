@@ -554,8 +554,18 @@ public actor TCPConnection: RFBConnection {
             throw VNCProtocolError.connectionClosed
         }
 
+        let host = Self.unbracketedHost(configuration.serverHostname)
+        let tlsServerName = Self.tlsServerName(for: host)
+        let validationHandler = configuration.certificateValidationHandler
+        let validatesChainItself = validationHandler != nil || tlsServerName == nil
+
         var tlsConfiguration = TLSConfiguration.makeClientConfiguration()
-        tlsConfiguration.certificateVerification = .fullVerification
+        // NIOSSL checks the certificate's name after the custom verification
+        // callback, so it would refuse a certificate the host app has accepted.
+        // validateCertificateChain already checks the name, so NIOSSL's own
+        // check is only needed when that callback isn't used.
+        tlsConfiguration.certificateVerification = validatesChainItself
+            ? .noHostnameVerification : .fullVerification
         tlsConfiguration.trustRoots = .default
         let context: NIOSSLContext
         do {
@@ -567,11 +577,7 @@ public actor TCPConnection: RFBConnection {
 
         let sslHandler: NIOSSLClientHandler
         do {
-            let host = Self.unbracketedHost(configuration.serverHostname)
-            let tlsServerName = Self.tlsServerName(for: host)
-            let isIPAddress = tlsServerName == nil
-            let validationHandler = configuration.certificateValidationHandler
-            if validationHandler != nil || isIPAddress {
+            if validatesChainItself {
                 sslHandler = try NIOSSLClientHandler(
                     context: context,
                     // NIOSSL intentionally rejects IP literals as SNI names.
