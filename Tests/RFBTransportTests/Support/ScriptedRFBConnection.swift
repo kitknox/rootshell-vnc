@@ -20,6 +20,7 @@ actor ScriptedRFBConnection: RFBConnection {
     private var disconnectHandler: (@Sendable (VNCProtocolError) -> Void)?
     private var readWaiters: [CheckedContinuation<Void, Never>] = []
     private var sendsHeld = false
+    private var heldFirstByte: UInt8?
     private var failsNextSend = false
     private var heldSendWaiters: [CheckedContinuation<Void, Never>] = []
     private var onSend: (@Sendable (Data) -> Data?)?
@@ -59,8 +60,10 @@ actor ScriptedRFBConnection: RFBConnection {
     }
 
     /// Suspend client sends until `releaseSends()`, so a test can enter the
-    /// session actor while one of its writes is in flight.
-    func holdSends() {
+    /// session actor while one of its writes is in flight. Select a first
+    /// byte to let unrelated control traffic pass until the expected write.
+    func holdSends(startingWith firstByte: UInt8? = nil) {
+        heldFirstByte = firstByte
         sendsHeld = true
     }
 
@@ -130,7 +133,7 @@ actor ScriptedRFBConnection: RFBConnection {
     }
 
     func send(_ data: Data) async throws {
-        while sendsHeld {
+        while sendsHeld && (heldFirstByte == nil || data.first == heldFirstByte) {
             await withCheckedContinuation { heldSendWaiters.append($0) }
         }
         if failsNextSend {

@@ -46,6 +46,7 @@ final class VNCSessionMediaPauseTests: XCTestCase {
         return viewer
     }
 
+    @MainActor
     private func waitUntil(
         seconds: Int = 5, _ condition: () async -> Bool
     ) async -> Bool {
@@ -58,6 +59,7 @@ final class VNCSessionMediaPauseTests: XCTestCase {
     }
 
     /// Finish the open negotiation, or start one, and show a picture.
+    @MainActor
     private func showPicture(
         from mac: ScriptedHighPerformanceMac,
         answering configuration: ScriptedHighPerformanceMac.MediaConfiguration? = nil
@@ -166,6 +168,257 @@ final class VNCSessionMediaPauseTests: XCTestCase {
         try mac.sendPicture(answered)
         let requests = await mac.displayRequests(count: before + 1)
         XCTAssertEqual(requests.count, before + 1)
+    }
+
+    /// The tab becomes visible while an unrelated write is ahead of the stop.
+    @MainActor
+    func testResumeWithdrawsAQueuedStop() async throws {
+        let viewer = try await connect()
+        defer { viewer.disconnect() }
+        let mac = try XCTUnwrap(macs.all.first)
+        let transport = try XCTUnwrap(viewer.activeTransport)
+        try await showPicture(from: mac)
+        let ready = await waitUntil {
+            await transport.appleMediaRequests.pending.isEmpty && viewer.isPresentingPicture
+        }
+        XCTAssertTrue(ready)
+        viewer.noteMediaBootstrapHealthy()
+
+        await mac.connection.holdSends(startingWith: 3) // FramebufferUpdateRequest
+        let write = Task { try await transport.requestFramebufferUpdate(incremental: true) }
+        let held = await waitUntil { await mac.connection.heldSendCount == 1 }
+        XCTAssertTrue(held)
+        let pause = Task { await viewer.setPictureUpdatesPaused(true) }
+        let queued = await waitUntil { await transport.queuedControlSendCount == 1 }
+        XCTAssertTrue(queued)
+        var resumed: Bool?
+        let resume = Task { resumed = await viewer.setPictureUpdatesPaused(false) }
+        let completed = await waitUntil { resumed != nil }
+        await mac.connection.releaseSends()
+        guard completed else {
+            resume.cancel()
+            return XCTFail("Resume waited for the writer instead of withdrawing the queued stop")
+        }
+        try await write.value
+        let stopped = await pause.value
+        XCTAssertEqual(resumed, true)
+        XCTAssertFalse(stopped)
+        let state = await transport.appleMediaPause
+        XCTAssertEqual(state, .off)
+        let configurations = await mac.mediaConfigurations()
+        XCTAssertEqual(configurations.map(\.videoOffers.count), [1])
+        let canPauseAgain = await viewer.setPictureUpdatesPaused(true)
+        XCTAssertTrue(canPauseAgain)
+    }
+
+    /// A reply can arrive before the client's send completes. The caller
+    /// must still know to resume and release any offers held by the transport.
+    @MainActor
+    func testIgnoredStopBeforeSendReturnsStillRequiresResume() async throws {
+        let viewer = try await connect()
+        defer { viewer.disconnect() }
+        let mac = try XCTUnwrap(macs.all.first)
+        let transport = try XCTUnwrap(viewer.activeTransport)
+        try await showPicture(from: mac)
+        let ready = await waitUntil {
+            await transport.appleMediaRequests.pending.isEmpty && viewer.isPresentingPicture
+        }
+        XCTAssertTrue(ready)
+        viewer.noteMediaBootstrapHealthy()
+        await mac.connection.holdSends(startingWith: 0x1c) // Media configuration
+        let pause = Task { await viewer.setPictureUpdatesPaused(true) }
+        let held = await waitUntil { await mac.connection.heldSendCount == 1 }
+        XCTAssertTrue(held)
+        do {
+            try await mac.sendMediaMessageTwo()
+        } catch {
+            await mac.connection.releaseSends()
+            throw error
+        }
+        let ignored = await waitUntil { await transport.appleMediaIgnoredStop }
+        await mac.connection.releaseSends()
+        XCTAssertTrue(ignored)
+        let needsResume = await pause.value
+        XCTAssertTrue(needsResume)
+        XCTAssertTrue(viewer.hasGivenUpPausingMedia)
+        let stillPaused = await viewer.setPictureUpdatesPaused(true)
+        XCTAssertTrue(stillPaused)
+
+        await mac.offerMedia(hdr: true)
+        let heldOffer = await waitUntil { await transport.heldAppleMediaMessageOne != nil }
+        XCTAssertTrue(heldOffer)
+        let resumed = await viewer.setPictureUpdatesPaused(false)
+        XCTAssertTrue(resumed)
+        let configurations = await mac.mediaConfigurations()
+        XCTAssertEqual(configurations.map(\.videoOffers.count), [1, 0, 1])
+        XCTAssertEqual(try configurations.last?.hdrModeBitmap(ofStream: 0), 9)
+        try await showPicture(from: mac, answering: configurations.last)
+        let active = await waitUntil { await transport.appleMediaPause == .off }
+        XCTAssertTrue(active)
+        let pausedAgain = await viewer.setPictureUpdatesPaused(true)
+        XCTAssertFalse(pausedAgain)
+    }
+
+    @MainActor
+    func testOverlappingResumesShareTheWriteResult() async throws {
+        let cases = [(false, false), (false, true), (true, false), (true, true)]
+        for (failWrite, interveningPause) in cases {
+            let viewer = try await connect()
+            defer { viewer.disconnect() }
+            let mac = try XCTUnwrap(macs.all.last)
+            try await showPicture(from: mac)
+            let paused = await pauses(viewer)
+            XCTAssertTrue(paused)
+            await mac.sendMediaError()
+            await mac.connection.holdSends(startingWith: 2) // SetEncodings
+            let first = Task { await viewer.setPictureUpdatesPaused(false) }
+            let held = await waitUntil { await mac.connection.heldSendCount == 1 }
+            XCTAssertTrue(held)
+            if interveningPause {
+                // A rejected pause must not detach callers from the resume
+                // whose SetEncodings write is still in progress.
+                var accepted: Bool?
+                let pause = Task { accepted = await viewer.setPictureUpdatesPaused(true) }
+                guard await waitUntil({ accepted != nil }) else {
+                    await mac.connection.releaseSends()
+                    pause.cancel()
+                    return XCTFail("Pause waited for the held resume write")
+                }
+                XCTAssertEqual(accepted, false)
+            }
+            var secondStarted = false
+            let second = Task {
+                secondStarted = true
+                return await viewer.setPictureUpdatesPaused(false)
+            }
+            let overlapping = await waitUntil { secondStarted }
+            if failWrite { await mac.connection.failNextSend() }
+            await mac.connection.releaseSends()
+            XCTAssertTrue(overlapping)
+            let results = await [first.value, second.value]
+            XCTAssertEqual(results, [!failWrite, !failWrite])
+            if !failWrite {
+                let awaitingReply = await viewer.setPictureUpdatesPaused(false)
+                XCTAssertTrue(awaitingReply)
+            }
+            let configurations = await mac.mediaConfigurations()
+            XCTAssertEqual(configurations.map(\.videoOffers.count), failWrite ? [1, 0] : [1, 0, 1])
+            if !failWrite {
+                try await showPicture(from: mac, answering: configurations.last)
+                let active = await waitUntil { await viewer.activeTransport?.appleMediaPause == .off }
+                XCTAssertTrue(active)
+            }
+        }
+    }
+
+    /// An offer replaces the decoder even while the viewer is hidden. No
+    /// picture is expected until an explicit resume starts a new generation.
+    @MainActor
+    func testReplacementOfferWhileStoppedWaitsForExplicitResume() async throws {
+        let viewer = try await connect()
+        defer { viewer.disconnect() }
+        let mac = try XCTUnwrap(macs.all.first)
+        try await showPicture(from: mac)
+        let transport = try XCTUnwrap(viewer.activeTransport)
+        for generation in 1...2 as ClosedRange<UInt64> {
+            let paused = await pauses(viewer)
+            XCTAssertTrue(paused)
+            await mac.sendMediaError()
+            let manager = try XCTUnwrap(viewer.videoStreamManager)
+            let stream = manager.decodeProgress.streamGeneration
+            await mac.offerStream()
+            let replaced = await waitUntil {
+                manager.decodeProgress.streamGeneration != stream
+                    && manager.currentMediaGeneration == generation
+            }
+            XCTAssertTrue(replaced)
+            // Cover startup FIR attempts and the entire resume timeout.
+            try await Task.sleep(for: .seconds(generation == 1 ? 6 : 11))
+            XCTAssertEqual(mac.takeKeyframeRequests(), [])
+            XCTAssertTrue(viewer.activeTransport === transport)
+            XCTAssertFalse(viewer.hasGivenUpPausingMedia)
+            let state = await transport.appleMediaPause
+            XCTAssertEqual(state, .stopped)
+            let resumed = await viewer.setPictureUpdatesPaused(false)
+            guard resumed else { return XCTFail("Could not resume generation \(generation)") }
+            let configurations = await mac.mediaConfigurations()
+            let answer = try XCTUnwrap(configurations.last)
+            try await showPicture(from: mac, answering: answer)
+            let active = await waitUntil { await transport.appleMediaPause == .off }
+            XCTAssertTrue(active)
+        }
+        XCTAssertEqual(macs.all.count, 1)
+    }
+
+    /// The replacement decoder starts at the same media generation. Only
+    /// its watchdog can see the new picture in its own decoded band tracker.
+    @MainActor
+    func testReplacedResumeDoesNotReconnectAHealthyStream() async throws {
+        let viewer = try await connect()
+        defer { viewer.disconnect() }
+        let mac = try XCTUnwrap(macs.all.first)
+        try await showPicture(from: mac)
+        let paused = await pauses(viewer)
+        XCTAssertTrue(paused)
+        await mac.sendMediaError()
+        let resumed = await viewer.setPictureUpdatesPaused(false)
+        XCTAssertTrue(resumed)
+        let configurations = await mac.mediaConfigurations()
+        try await mac.sendMediaMessageTwo()
+        let manager = try XCTUnwrap(viewer.videoStreamManager)
+        let awaitingPicture = await waitUntil {
+            await viewer.activeTransport?.appleMediaPause == .awaitingPicture
+                && manager.currentMediaGeneration == 2
+        }
+        XCTAssertTrue(awaitingPicture)
+        let stream = manager.decodeProgress.streamGeneration
+        await mac.offerStream()
+        let replaced = await waitUntil {
+            manager.decodeProgress.streamGeneration != stream && manager.currentMediaGeneration == 2
+        }
+        XCTAssertTrue(replaced)
+        try mac.sendPicture(try XCTUnwrap(configurations.last))
+        let healthy = await waitUntil { await viewer.activeTransport?.appleMediaPause == .off }
+        XCTAssertTrue(healthy)
+        // Allow the retired watchdog's entire FIR and reconnect window to pass.
+        try await Task.sleep(for: .seconds(11))
+        XCTAssertEqual(mac.takeKeyframeRequests(), [])
+        XCTAssertEqual(macs.all.count, 1)
+        XCTAssertFalse(viewer.hasGivenUpPausingMedia)
+    }
+
+    /// The picture overtakes a control reply that never comes. A pending
+    /// display change must not leave the connection stuck in resume forever.
+    @MainActor
+    func testDecodedResumeWithoutAnAnswerReconnects() async throws {
+        let viewer = try await connect(sizing: .matchClient, playsSound: false)
+        defer { viewer.disconnect() }
+        let mac = try XCTUnwrap(macs.all.first)
+        try await showPicture(from: mac)
+        let paused = await pauses(viewer)
+        XCTAssertTrue(paused)
+        await mac.sendMediaError()
+        let count = await mac.displayRequests().count
+        _ = try await viewer.activeTransport?.requestRemoteDisplaySize(
+            pixelWidth: 2384, pixelHeight: 1456, pointWidth: 1192, pointHeight: 728)
+        let resumed = await viewer.setPictureUpdatesPaused(false)
+        XCTAssertTrue(resumed)
+        let configurations = await mac.mediaConfigurations()
+        let before = await viewer.currentStatistics()?.framesDecoded ?? 0
+        try mac.sendPicture(try XCTUnwrap(configurations.last))
+        let decoded = await waitUntil {
+            await viewer.currentStatistics()?.framesDecoded ?? 0 > before
+        }
+        XCTAssertTrue(decoded)
+        let recovered = await waitUntil(seconds: 20) {
+            macs.all.count == 2 && viewer.connectionState.isConnected
+        }
+        XCTAssertTrue(recovered)
+        let sent = await mac.displayRequests().count
+        XCTAssertEqual(sent, count, "Do not resize an unacknowledged stream")
+        XCTAssertTrue(viewer.hasGivenUpPausingMedia)
+        let tiles = await viewer.activeTransport?.currentAppleMediaTilesPerFrame
+        XCTAssertEqual(tiles, 1)
     }
 
     /// A Mac offers its stream twice at the start. The second offer replaces

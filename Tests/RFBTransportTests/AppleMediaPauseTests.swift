@@ -209,6 +209,23 @@ final class AppleMediaPauseTests: XCTestCase {
 
     // MARK: - Resuming
 
+    /// A higher-priority resume can reach the actor before an earlier stop.
+    func testAnOlderStopCannotOvertakeAResume() async throws {
+        let mac = try await streamingMac()
+        try await mac.session.resumeAppleMedia(sequence: 2)
+        try await mac.session.stopAppleMedia(generation: 1, sequence: 1)
+        let state = await mac.session.appleMediaPause
+        XCTAssertEqual(state, .off)
+        let sent = await mac.mediaConfigurations()
+        XCTAssertEqual(sent.map(\.videoOffers.count), [1])
+
+        try await mac.session.stopAppleMedia(generation: 1, sequence: 3)
+        try await mac.session.resumeAppleMedia(sequence: 2)
+        let stopped = await mac.session.appleMediaPause
+        XCTAssertEqual(stopped, .stopped)
+        await mac.session.disconnect()
+    }
+
     /// The Mac answers in order, so its answer to the stop can come after the
     /// resume. It must not end the new negotiation.
     func testAResumeDoesNotWaitForTheAnswerToTheStop() async throws {
@@ -237,9 +254,9 @@ final class AppleMediaPauseTests: XCTestCase {
         let ignored = await mac.session.appleMediaIgnoredStop
         XCTAssertFalse(ignored)
         let retired = await mac.session.noteAppleMediaDecoded(generation: 1)
-        XCTAssertFalse(retired, "A picture of the old stream does not end the pause")
+        XCTAssertEqual(retired, .obsolete, "A picture of the old stream does not end the pause")
         let finished = await mac.session.noteAppleMediaDecoded(generation: 2)
-        XCTAssertTrue(finished)
+        XCTAssertEqual(finished, .resumed)
         pause = await mac.session.appleMediaPause
         XCTAssertEqual(pause, .off)
 
@@ -268,11 +285,11 @@ final class AppleMediaPauseTests: XCTestCase {
         XCTAssertEqual(answered.count, 4)
         for generation in 2...3 as ClosedRange<UInt64> {
             let early = await mac.session.noteAppleMediaDecoded(generation: generation)
-            XCTAssertFalse(early, "The newer stream is not answered yet")
+            XCTAssertEqual(early, generation == 2 ? .obsolete : .awaitingAnswer)
         }
         try await accept(from: mac)
         let finished = await mac.session.noteAppleMediaDecoded(generation: 3)
-        XCTAssertTrue(finished)
+        XCTAssertEqual(finished, .resumed)
         await mac.session.disconnect()
     }
 
@@ -310,7 +327,7 @@ final class AppleMediaPauseTests: XCTestCase {
         XCTAssertEqual(answered.videoOffers.count, 1)
         try await accept(from: mac)
         let isOver = await mac.session.noteAppleMediaDecoded(generation: 3)
-        XCTAssertTrue(isOver)
+        XCTAssertEqual(isOver, .resumed)
         await mac.session.disconnect()
     }
 
@@ -325,7 +342,7 @@ final class AppleMediaPauseTests: XCTestCase {
         try await accept(from: mac)
         _ = try await mac.sendMediaMessageOne()
         let isOver = await mac.session.noteAppleMediaDecoded(generation: 2)
-        XCTAssertFalse(isOver)
+        XCTAssertEqual(isOver, .obsolete)
         try await accept(from: mac)
         try await settle()
         let waiting = await mac.displayRequests()

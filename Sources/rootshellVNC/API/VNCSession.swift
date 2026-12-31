@@ -1474,6 +1474,15 @@ public final class VNCSession {
     /// The last media whose watchdog saw every tile decode.
     @ObservationIgnored
     private var healthyMedia: MediaIdentity?
+    /// Order tab visibility changes before crossing to the transport actor.
+    @ObservationIgnored
+    private var mediaPauseSequence: UInt64 = 0
+    /// Duplicate resumes share the write result until the operation finishes.
+    /// A rejected pause must not supersede its sequence.
+    @ObservationIgnored
+    private var pendingMediaResume: (
+        transport: TransportSession, sequence: UInt64, task: Task<Bool, Never>
+    )?
     /// True from a stop until the resumed stream shows a whole picture.
     @ObservationIgnored
     private var isMediaPauseOpen = false
@@ -2661,7 +2670,9 @@ public final class VNCSession {
     /// has no way to do it. After a pause in Standard mode the picture is old
     /// until ``refreshedImage(timeout:)``. High Performance needs
     /// ``VNCConfiguration/pausesHighPerformanceMedia`` and starts a new stream
-    /// afterwards. The old picture stays until the first new one.
+    /// afterwards. The old picture stays until the first new one. A true
+    /// pause result calls for a matching resume even if the Mac kept sending
+    /// video, since the viewer defers new offers and display changes.
     @discardableResult
     public func setPictureUpdatesPaused(_ paused: Bool) async -> Bool {
         guard let transport = transportSession, connectionState.isConnected else { return false }
@@ -2672,32 +2683,57 @@ public final class VNCSession {
     }
 
     private func stopMedia(on transport: TransportSession) async -> Bool {
-        if await transport.appleMediaIgnoredStop {
-            giveUpPausingMedia(reason: "the Mac kept sending")
+        // The transport cannot stop a stream that is still resuming. Reject
+        // the pause before it can invalidate the shared resume result.
+        if pendingMediaResume?.transport === transport { return false }
+        // Submit the intent before yielding. A newer resume must be able to
+        // withdraw this stop even while another control write is in flight.
+        guard canStopMedia, let healthyMedia else {
+            // Disabling future stops does not close an existing pause.
+            return await transport.appleMediaPause == .stopped && transportSession === transport
         }
-        if await transport.appleMediaPause == .stopped { return true }
-        guard canStopMedia, let healthyMedia, transportSession === transport else { return false }
+        mediaPauseSequence += 1
+        let sequence = mediaPauseSequence
         isMediaPauseOpen = true
         do {
-            try await transport.stopAppleMedia(generation: healthyMedia.generation)
+            try await transport.stopAppleMedia(generation: healthyMedia.generation, sequence: sequence)
         } catch {
             logger.info("The media stream was not stopped: \(error)")
         }
+        let ignored = await transport.appleMediaIgnoredStop
         let pause = await transport.appleMediaPause
-        guard transportSession === transport else { return false }
+        guard transportSession === transport, sequence == mediaPauseSequence else { return false }
         isMediaPauseOpen = pause != .off
+        if ignored {
+            giveUpPausingMedia(reason: "the Mac kept sending")
+        }
         return pause == .stopped
     }
 
     private func resumeMedia(on transport: TransportSession) async -> Bool {
-        guard await transport.appleMediaPause == .stopped else { return false }
-        do {
-            try await transport.resumeAppleMedia()
-            return true
-        } catch {
-            logger.warning("Could not resume the media stream: \(error)")
-            return false
+        if let pending = pendingMediaResume, pending.transport === transport,
+           pending.sequence == mediaPauseSequence {
+            return await pending.task.value
         }
+        mediaPauseSequence += 1
+        let sequence = mediaPauseSequence
+        let task = Task { [weak self] in
+            do {
+                let resumed = try await transport.resumeAppleMedia(sequence: sequence)
+                let pause = await transport.appleMediaPause
+                guard let self, self.transportSession === transport,
+                      self.mediaPauseSequence == sequence else { return false }
+                if pause == .off { self.isMediaPauseOpen = false }
+                return resumed
+            } catch {
+                self?.logger.warning("Could not resume the media stream: \(error)")
+                return false
+            }
+        }
+        pendingMediaResume = (transport, sequence, task)
+        let resumed = await task.value
+        if pendingMediaResume?.sequence == sequence { pendingMediaResume = nil }
+        return resumed
     }
 
     private var canStopMedia: Bool {
@@ -2718,21 +2754,36 @@ public final class VNCSession {
         logger.warning("Not pausing High Performance in this session again: \(reason)")
     }
 
-    /// The watchdog of `generation` saw every tile decode.
+    private func ownsMedia(_ media: MediaIdentity, on transport: TransportSession) -> Bool {
+        transportSession === transport && videoStreamManager?.isStreamActive == true && currentMedia == media
+    }
+
+    /// Every tile decoded. UDP can arrive first, but an unanswered configuration
+    /// blocks all later display changes. Give the reply the same grace as video.
     private func noteMediaGenerationHealthy(
-        _ generation: UInt64, on transport: TransportSession, endsPause: Bool
+        _ media: MediaIdentity, on transport: TransportSession, endsPause: Bool
     ) async {
-        var isCurrent: Bool {
-            transportSession === transport && currentMedia?.generation == generation
+        guard ownsMedia(media, on: transport) else { return }
+        guard endsPause else {
+            noteMediaBootstrapHealthy()
+            return
         }
-        guard isCurrent else { return }
-        noteMediaBootstrapHealthy()
-        guard endsPause else { return }
-        while await !transport.noteAppleMediaDecoded(generation: generation) {
-            try? await Task.sleep(for: .milliseconds(100))
-            guard isCurrent else { return }
+        let deadline = ContinuousClock.now + .seconds(Self.mediaSourceStartupGrace)
+        var result = await transport.noteAppleMediaDecoded(generation: media.generation)
+        while result == .awaitingAnswer {
+            guard ownsMedia(media, on: transport), !Task.isCancelled else { return }
+            if ContinuousClock.now >= deadline {
+                giveUpPausingMedia(reason: "the Mac did not answer the resume")
+                forceMediaBootstrapReconnect(reason: "no answer to the resumed media configuration")
+                return
+            }
+            do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+            guard ownsMedia(media, on: transport) else { return }
+            result = await transport.noteAppleMediaDecoded(generation: media.generation)
         }
-        guard transportSession === transport else { return }
+        guard result == .resumed, transportSession === transport else { return }
+        // Applying a queued resize can already have started the next generation.
+        if currentMedia == media { noteMediaBootstrapHealthy() }
         isMediaPauseOpen = false
         lossesDuringMediaPause = 0
         logger.info("The media stream resumed")
@@ -4615,17 +4666,17 @@ public final class VNCSession {
             return
         }
         let transport = transportSession
+        let media = currentMedia
         Task { [weak self] in
             // Retrying High Performance cannot help a path below its floor.
-            if let transport,
-               await transport.appleMediaPathBelowHighPerformanceFloor,
-               let self,
-               self.transportSession === transport,
+            let belowFloor = await transport?.appleMediaPathBelowHighPerformanceFloor
+            guard let self, self.transportSession === transport, self.currentMedia == media else { return }
+            if belowFloor == true,
                self.stepDownHighPerformance(
                    reason: "network below High Performance's bandwidth floor") {
                 return
             }
-            self?.retryMediaBootstrap(
+            self.retryMediaBootstrap(
                 reason: reason,
                 retryTilesPerFrame: retryTilesPerFrame,
                 transport: transport)
@@ -5893,7 +5944,7 @@ public final class VNCSession {
         // generation sink, which bumps only `mediaGeneration` and starts its
         // own per-generation watchdog. Checking `streamGeneration` alone lets
         // this watchdog act on a stream that a successor already owns.
-        let startingMediaGeneration = manager.currentMediaGeneration
+        let startupMedia = MediaIdentity(stream: streamGeneration, generation: manager.currentMediaGeneration)
         let recoveryCoordinator = superviseVideoLoss(
             primary: manager, secondary: secondaryManager, transport: transportSession)
 
@@ -5903,18 +5954,18 @@ public final class VNCSession {
         // an IRAP, so a damaged startup burst is unrecoverable in-session —
         // escalate to a reconnect with a reduced initial capacity.
         if let transport = transportSession {
-            let watchdogManager = manager
             let log = logger
-            Task { [weak self, weak transport, weak watchdogManager, recoveryCoordinator] in
+            Task { [weak self, weak transport, recoveryCoordinator] in
                 var firAttempts = 0
                 var lastStatus = (decoded: 0, sources: 0)
                 for tick in 1...14 {
                     try? await Task.sleep(for: .seconds(1))
                     // A newer stream or media generation has its own watchdog.
                     // This one no longer counts the tiles that decode.
-                    guard let transport, let m = watchdogManager, m.isStreamActive,
-                          m.decodeProgress.streamGeneration == streamGeneration,
-                          m.currentMediaGeneration == startingMediaGeneration else { return }
+                    // A replacement offer can arrive during a deliberate
+                    // stop. Resume starts a new generation with its own timer.
+                    guard let transport, await transport.appleMediaPause == .off,
+                          self?.ownsMedia(startupMedia, on: transport) == true else { return }
                     // This watchdog owns display zero's decoder. The transport
                     // source count includes every negotiated display, so use
                     // this display's negotiated band count here.
@@ -5934,6 +5985,7 @@ public final class VNCSession {
                     if sources == 1, decoded == 0, tick >= Self.mediaSourceStartupGrace,
                        await transport.videoSourceCount == 0,
                        await transport.appleMediaCaptureExceedsOnePicture {
+                        guard self?.ownsMedia(startupMedia, on: transport) == true else { return }
                         self?.forceMediaBootstrapReconnect(
                             reason: "one-picture profile produced no video source",
                             retryTilesPerFrame: 4)
@@ -5943,6 +5995,7 @@ public final class VNCSession {
                     // here, and only Standard can show anything.
                     if decoded == 0, tick >= Self.mediaSourceStartupGrace,
                        await transport.videoSourceCount == 0,
+                       self?.ownsMedia(startupMedia, on: transport) == true,
                        self?.fallBackToStandard(
                            reason: "no video reached this device") == true {
                         return
@@ -5952,16 +6005,17 @@ public final class VNCSession {
                           await recoveryCoordinator.begin() else {
                         continue
                     }
+                    guard self?.ownsMedia(startupMedia, on: transport) == true else {
+                        await recoveryCoordinator.finish()
+                        return
+                    }
                     firAttempts += 1
                     log.warning("Startup media watchdog: \(decoded)/\(sources) sources decoding "
                         + "(attempt \(firAttempts)); requesting native FIR after rate settled")
                     await transport.requestVideoKeyframe()
                     await recoveryCoordinator.finish()
                 }
-                guard let self,
-                      let m = watchdogManager, m.isStreamActive,
-                      m.decodeProgress.streamGeneration == streamGeneration,
-                      m.currentMediaGeneration == startingMediaGeneration else { return }
+                guard let self, let transport, self.ownsMedia(startupMedia, on: transport) else { return }
                 let reason = "\(lastStatus.decoded)/\(lastStatus.sources) bands decoding "
                     + "after \(firAttempts) FIR attempts"
 
@@ -5981,17 +6035,7 @@ public final class VNCSession {
                     // successor actually takes ownership.
                     for _ in 1...5 {
                         try? await Task.sleep(for: .seconds(1))
-                        guard let current = watchdogManager,
-                              current.isStreamActive else { return }
-                        // Either counter moving means a successor owns this
-                        // stream and will escalate on its own if it fails. A
-                        // whole new stream offer bumps `streamGeneration`; an
-                        // in-session renegotiation bumps only `mediaGeneration`
-                        // and starts its own per-generation watchdog, whose FIR
-                        // ladder runs longer than the wait here.
-                        guard current.decodeProgress.streamGeneration == streamGeneration,
-                              current.currentMediaGeneration == startingMediaGeneration
-                        else { return }
+                        guard self.ownsMedia(startupMedia, on: transport) else { return }
                         // The re-request can also be answered with a fresh
                         // IRAP inside the current generation, in which case
                         // the bands simply start decoding and there is
@@ -6137,6 +6181,7 @@ public final class VNCSession {
             let prepareDecoder: @Sendable (UInt64, Int) -> Void = {
                 [weak self, weak transport, sinkManager] generation, numberOfTiles in
                 queue.async { [weak self, weak transport, sinkManager] in
+                    guard sinkManager.decodeProgress.streamGeneration == streamGeneration else { return }
                     sinkManager.prepareForStreamReconfiguration(
                         mediaGeneration: generation,
                         numberOfTiles: numberOfTiles)
@@ -6161,41 +6206,42 @@ public final class VNCSession {
                     // media. Require every new tile to decode before declaring
                     // this generation live, otherwise the atomic renderer can
                     // retain the old whole-screen frame forever.
-                    Task { [weak self, weak transport, weak sinkManager, recoveryCoordinator] in
+                    let media = MediaIdentity(stream: streamGeneration, generation: generation)
+                    Task { @MainActor [weak self, weak transport, recoveryCoordinator] in
+                        guard let transport else { return }
                         // A resume may first have to wake the Mac's display. It
                         // had this many tiles before, so do not try others.
-                        let isResuming = await transport?.appleMediaPause ?? .off != .off
-                        for attempt in 1...(isResuming ? 10 : 8) {
+                        let isResuming: Bool
+                        switch await transport.appleMediaPause {
+                        case .stopped: return // A replacement decoder has nothing to decode yet.
+                        case .off: isResuming = false
+                        case .resuming, .awaitingPicture: isResuming = true
+                        }
+                        let attempts = isResuming ? Self.mediaSourceStartupGrace : 8
+                        for attempt in 1...attempts {
                             for _ in 1...10 where decodedBands.count < numberOfTiles {
-                                try? await Task.sleep(for: .milliseconds(100))
+                                do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
                             }
-                            guard let transport,
-                                  let manager = sinkManager,
-                                  manager.isStreamActive,
-                                  manager.currentMediaGeneration == generation else { return }
+                            // A repeated stream offer reuses the manager and
+                            // media generation, but replaces decodedBands.
+                            guard self?.ownsMedia(media, on: transport) == true else { return }
                             let decoded = decodedBands.count
-                            if decoded >= numberOfTiles {
-                                if attempt > 1 {
-                                    generationLog.info(
-                                        "Media generation \(generation) ready: "
-                                            + "\(decoded)/\(numberOfTiles) tiles decoded")
-                                }
-                                await self?.noteMediaGenerationHealthy(
-                                    generation, on: transport, endsPause: isResuming)
-                                return
-                            }
+                            if decoded >= numberOfTiles { break }
                             if !isResuming, numberOfTiles == 1, decoded == 0, attempt >= 3,
                                await transport.videoSourceCount == 0 {
-                                await MainActor.run { [weak self] in
-                                    self?.forceMediaBootstrapReconnect(
-                                        reason: "one-picture reconfiguration produced no video source",
-                                        retryTilesPerFrame: 4)
-                                }
+                                guard self?.ownsMedia(media, on: transport) == true else { return }
+                                self?.forceMediaBootstrapReconnect(
+                                    reason: "one-picture reconfiguration produced no video source",
+                                    retryTilesPerFrame: 4)
                                 return
                             }
                             let ready = await transport.isReadyForVideoKeyframeRecovery()
                             guard (ready || attempt >= 4),
                                   await recoveryCoordinator.begin() else { continue }
+                            guard self?.ownsMedia(media, on: transport) == true else {
+                                await recoveryCoordinator.finish()
+                                return
+                            }
                             generationLog.warning(
                                 "Media generation \(generation) has \(decoded)/"
                                     + "\(numberOfTiles) decoded tiles; requesting FIR "
@@ -6203,31 +6249,21 @@ public final class VNCSession {
                             await transport.requestVideoKeyframe()
                             await recoveryCoordinator.finish()
                         }
-                        // Still dead after the FIR ladder: this generation's
-                        // bootstrap was lost and the server will not replace
-                        // it in-session. Reconnect with a gentler burst.
-                        guard let transport,
-                              let manager = sinkManager,
-                              manager.isStreamActive,
-                              manager.currentMediaGeneration == generation else { return }
+                        guard let self, self.ownsMedia(media, on: transport) else { return }
                         let decoded = decodedBands.count
-                        guard decoded < numberOfTiles else {
-                            await self?.noteMediaGenerationHealthy(
-                                generation, on: transport, endsPause: isResuming)
+                        if decoded >= numberOfTiles {
+                            await self.noteMediaGenerationHealthy(
+                                media, on: transport, endsPause: isResuming)
                             return
                         }
-                        await MainActor.run { [weak self] in
-                            guard let self, self.transportSession === transport,
-                                  manager.currentMediaGeneration == generation else { return }
-                            if isResuming {
-                                self.giveUpPausingMedia(reason: "the stream did not come back")
-                            }
-                            self.forceMediaBootstrapReconnect(
-                                reason: "generation \(generation): \(decoded)/"
-                                    + "\(numberOfTiles) tiles decoding",
-                                retryTilesPerFrame:
-                                    !isResuming && numberOfTiles == 1 && decoded == 0 ? 4 : nil)
+                        if isResuming {
+                            self.giveUpPausingMedia(reason: "the stream did not come back")
                         }
+                        self.forceMediaBootstrapReconnect(
+                            reason: "generation \(generation): \(decoded)/"
+                                + "\(numberOfTiles) tiles decoding",
+                            retryTilesPerFrame:
+                                !isResuming && numberOfTiles == 1 && decoded == 0 ? 4 : nil)
                     }
                 }
             }

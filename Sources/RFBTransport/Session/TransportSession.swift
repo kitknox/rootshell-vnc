@@ -653,6 +653,10 @@ public actor TransportSession {
         case awaitingPicture
     }
     package private(set) var appleMediaPause = AppleMediaPause.off
+    /// A stop may still be waiting for the control writer. A resume can
+    /// withdraw it until the writer commits the no-video configuration.
+    private var pendingAppleMediaStop: UInt64?
+    private var latestMediaPauseRequest: UInt64 = 0
     /// The newest message 1 we answered. A resume answers it again.
     private var lastAppleMediaMessageOne: Data?
     /// The newest one that came during a pause. The resume answers it instead.
@@ -7978,6 +7982,15 @@ public actor TransportSession {
 
     // MARK: - Stopping the media stream
 
+    /// Use the caller's order even if tasks reach the actor out of order.
+    /// Direct transport callers can use the order in which calls arrive.
+    private func beginMediaPauseRequest(_ sequence: UInt64?) -> UInt64? {
+        let request = sequence ?? (latestMediaPauseRequest + 1)
+        guard request > latestMediaPauseRequest else { return nil }
+        latestMediaPauseRequest = request
+        return request
+    }
+
     /// Stop the Mac's video and sound while nothing shows them. The connection
     /// and input stay. The protocol has no message for this: a configuration
     /// makes the Mac end the running stream first, and one without video gives
@@ -7986,15 +7999,22 @@ public actor TransportSession {
     /// `generation` is the one that shows a picture, counted from 1 on this
     /// connection. Check ``appleMediaPause`` afterwards: a stream that is just
     /// starting, or a server that is not a Mac, is left alone.
-    package func stopAppleMedia(generation: UInt64) async throws {
-        guard canStopAppleMedia(generation: generation) else { return }
+    package func stopAppleMedia(generation: UInt64, sequence: UInt64? = nil) async throws {
+        guard let request = beginMediaPauseRequest(sequence),
+              canStopAppleMedia(generation: generation) else { return }
+        pendingAppleMediaStop = request
+        defer {
+            if pendingAppleMediaStop == request { pendingAppleMediaStop = nil }
+        }
         var isStop = false
         do {
             try await sendAppleMediaControlPayload { [self] in
                 // Earlier writes went first: a new offer may have arrived, or
                 // another call has stopped the stream.
-                guard canStopAppleMedia(generation: generation) else { throw CancellationError() }
+                guard pendingAppleMediaStop == request,
+                      canStopAppleMedia(generation: generation) else { throw CancellationError() }
                 let message = try appleMediaStopMessage()
+                pendingAppleMediaStop = nil
                 isStop = true
                 appleMediaPause = .stopped
                 appleMediaRequests.append(.stop)
@@ -8007,11 +8027,24 @@ public actor TransportSession {
     }
 
     /// Start the stream again, without waiting for the answer to the stop.
-    package func resumeAppleMedia() async throws {
-        guard appleMediaPause == .stopped else { return }
+    @discardableResult
+    package func resumeAppleMedia(sequence: UInt64? = nil) async throws -> Bool {
+        guard beginMediaPauseRequest(sequence) != nil else { return false }
+        if pendingAppleMediaStop != nil {
+            pendingAppleMediaStop = nil
+            return true
+        }
+        // The configuration may already be on the wire while the reply or
+        // first picture is pending. Do not start another generation.
+        switch appleMediaPause {
+        case .off: return false
+        case .resuming, .awaitingPicture: return true
+        case .stopped: break
+        }
         appleMediaPause = .resuming
         do {
             try await requestResumedAppleMedia()
+            return true
         } catch {
             throw await endConnection(afterFailedMediaRequest: error)
         }
@@ -8041,16 +8074,23 @@ public actor TransportSession {
         try await answerAppleMediaMessageOne(messageOne)
     }
 
-    /// Every tile of `generation` has decoded. Returns true if that completes
-    /// a resume. The picture comes over UDP and can overtake the Mac's answer.
-    /// Then this returns false, and the caller has to try again.
-    package func noteAppleMediaDecoded(generation: UInt64) async -> Bool {
+    package enum AppleMediaResumeResult: Sendable {
+        case resumed
+        case awaitingAnswer
+        case obsolete
+    }
+
+    /// UDP can overtake the control reply. Only a picture of the current
+    /// generation with an outstanding answer should keep its watchdog alive.
+    package func noteAppleMediaDecoded(generation: UInt64) async -> AppleMediaResumeResult {
+        guard generation == appleMediaGenerationTracker.generation,
+              appleMediaPause == .resuming || appleMediaPause == .awaitingPicture,
+              !disconnectRequested, !terminalDisconnectHandled else { return .obsolete }
         guard appleMediaPause == .awaitingPicture,
-              generation == appleMediaGenerationTracker.generation,
-              !appleMediaGenerationTracker.isAwaitingAnswer else { return false }
+              !appleMediaGenerationTracker.isAwaitingAnswer else { return .awaitingAnswer }
         appleMediaPause = .off
         await applyQueuedVirtualDisplayAfterMediaReady()
-        return true
+        return .resumed
     }
 
     /// Only a Mac is known to stop, and only Macs offer security type 33.
@@ -8059,7 +8099,7 @@ public actor TransportSession {
             && !disconnectRequested && !isDisconnecting && !terminalDisconnectHandled
             && stateMachine.offeredSecurityTypes.contains(.macAuthentication)
             && requestedDisplayCount == 1 && isAppleRemoteDisplayResizeSettled
-            && appleMediaPause == .off && lastAppleMediaMessageOne != nil
+            && appleMediaPause == .off && !appleMediaIgnoredStop && lastAppleMediaMessageOne != nil
             && appleMediaRequests.pending.isEmpty
             && !appleMediaGenerationTracker.isAwaitingAnswer
             && appleMediaGenerationTracker.generation == generation
