@@ -32,6 +32,43 @@ struct AppleMediaNegotiationGenerationTracker {
     }
 }
 
+/// The media configurations (client command 28) the Mac has not answered yet,
+/// oldest first. It answers each one once and in order, with message 2 or with
+/// an error, and neither says which one it answers.
+struct AppleMediaRequestQueue {
+    enum Request: Sendable, Equatable {
+        case stream
+        /// A configuration without video, which stops the running stream.
+        case stop
+    }
+
+    private(set) var pending: [Request] = []
+
+    mutating func append(_ request: Request) {
+        pending.append(request)
+    }
+
+    /// The write of the newest `request` failed, so no answer will come.
+    mutating func removeLast(_ request: Request) {
+        guard let index = pending.lastIndex(of: request) else { return }
+        pending.remove(at: index)
+    }
+
+    /// An error answers the oldest request. For a stop it is the confirmation:
+    /// the old stream is gone and there is no new one to start.
+    mutating func finishWithError() -> Request? {
+        pending.isEmpty ? nil : pending.removeFirst()
+    }
+
+    /// The Mac accepted a stream. Nothing older is still open: a server may
+    /// never answer a configuration sent before its first offer. Returns false
+    /// if the Mac did not treat a stop as one.
+    mutating func finishWithMessageTwo() -> Bool {
+        defer { pending.removeAll() }
+        return pending.first != .stop
+    }
+}
+
 enum AppleMediaViewerClient: Sendable, Equatable {
     case remoteDesktopScreenSharing
     case appleRemoteDesktop
