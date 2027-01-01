@@ -104,6 +104,9 @@ let package = Package(
             dependencies: [
                 "RFBTransport", "RFBProtocol", "RFBRendering", "rootshellVNC",
                 .product(name: "BigInt", package: "BigInt"),
+                .product(name: "NIOCore", package: "swift-nio"),
+                .product(name: "NIOSSL", package: "swift-nio-ssl"),
+                .product(name: "NIOTransportServices", package: "swift-nio-transport-services"),
             ],
             swiftSettings: [.swiftLanguageMode(.v6)]
         ),
