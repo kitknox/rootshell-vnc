@@ -29,6 +29,77 @@ final class RemoteViewportStateTests: XCTestCase {
             framebufferSize: framebufferSize))
     }
 
+    func testWidthFitMapsTouchesIntoCroppedDesktop() throws {
+        let viewport = RemoteViewportState(fitMode: .width)
+        let view = CGSize(width: 960, height: 360)
+        let frame = try XCTUnwrap(viewport.displayedFrame(
+            viewSize: view, framebufferSize: framebufferSize))
+        XCTAssertEqual(frame, CGRect(x: 0, y: -90, width: 960, height: 540))
+        XCTAssertEqual(viewport.renderScale(viewSize: view, framebufferSize: framebufferSize), 1.5)
+
+        let topLeft = try XCTUnwrap(viewport.framebufferPoint(
+            for: .zero, viewSize: view, framebufferSize: framebufferSize))
+        XCTAssertEqual(topLeft.x, 0, accuracy: 0.001)
+        XCTAssertEqual(topLeft.y, 180, accuracy: 0.001)
+
+        let touch = try XCTUnwrap(viewport.framebufferPoint(
+            for: CGPoint(x: 720, y: 300), viewSize: view, framebufferSize: framebufferSize))
+        XCTAssertEqual(touch.x, 1440, accuracy: 0.001)
+        XCTAssertEqual(touch.y, 780, accuracy: 0.001)
+    }
+
+    func testWidthFitRoundingDoesNotEnableAutomaticPanning() {
+        let viewport = RemoteViewportState(fitMode: .width)
+        // Multiplying the fit scale by 1920 rounds just below 490 points.
+        let view = CGSize(width: 490, height: 500)
+        let pointer = CGPoint(x: 0, y: view.height / 2)
+
+        XCTAssertEqual(viewport.renderScale(viewSize: view, framebufferSize: framebufferSize), 1)
+        XCTAssertEqual(viewport.edgeScrollTranslation(
+            for: pointer, viewSize: view, framebufferSize: framebufferSize,
+            elapsedTime: 1.0 / 60), .zero)
+        XCTAssertEqual(viewport.cursorFollowingTranslation(
+            for: pointer, viewSize: view, framebufferSize: framebufferSize), .zero)
+        XCTAssertEqual(viewport.translationToReveal(
+            viewPoint: pointer, viewSize: view, framebufferSize: framebufferSize,
+            inset: 24), .zero)
+    }
+
+    func testWidthFitAllowsAutomaticPanningWhenVerticallyCropped() {
+        let viewport = RemoteViewportState(fitMode: .width)
+        let view = CGSize(width: 960, height: 360)
+        let pointer = CGPoint(x: view.width / 2, y: 0)
+
+        XCTAssertGreaterThan(viewport.edgeScrollTranslation(
+            for: pointer, viewSize: view, framebufferSize: framebufferSize,
+            elapsedTime: 1.0 / 60).height, 0)
+        XCTAssertGreaterThan(viewport.cursorFollowingTranslation(
+            for: pointer, viewSize: view, framebufferSize: framebufferSize).height, 0)
+        XCTAssertGreaterThan(viewport.translationToReveal(
+            viewPoint: pointer, viewSize: view, framebufferSize: framebufferSize,
+            inset: 24).height, 0)
+    }
+
+    func testWidthFitMapsTouchesAfterPanAndResize() throws {
+        var viewport = RemoteViewportState(fitMode: .width)
+        let view = CGSize(width: 960, height: 360)
+        viewport.pan(by: CGSize(width: 0, height: 90),
+                     viewSize: view, framebufferSize: framebufferSize)
+        XCTAssertEqual(viewport.framebufferPoint(
+            for: .zero, viewSize: view, framebufferSize: framebufferSize), .zero)
+
+        viewport.reset()
+        let resizedView = CGSize(width: 480, height: 180)
+        let touch = try XCTUnwrap(viewport.framebufferPoint(
+            for: CGPoint(x: 360, y: 150), viewSize: resizedView, framebufferSize: framebufferSize))
+        XCTAssertEqual(touch.x, 1440, accuracy: 0.001)
+        XCTAssertEqual(touch.y, 780, accuracy: 0.001)
+
+        XCTAssertEqual(
+            viewport.displayedFrame(viewSize: viewSize, framebufferSize: framebufferSize),
+            RemoteViewportState().displayedFrame(viewSize: viewSize, framebufferSize: framebufferSize))
+    }
+
     func testNearMatchFillsTheViewExactly() throws {
         // Match Client rounds 1371×1022 points to 1368×1024 on its 8-point grid.
         let view = CGSize(width: 1371, height: 1022)
