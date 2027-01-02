@@ -2386,7 +2386,7 @@ public actor TransportSession {
         }
 
         // Step 3: Read security result
-        // Apple auth types (30, 33) have server-specific result handling.
+        // Apple auth types (30, 33, 36) have server-specific result handling.
         // For standard RFB 3.7, None alone omits SecurityResult; every
         // authenticating type, including VeNCrypt, must consume it before
         // ServerInit.
@@ -2440,7 +2440,7 @@ public actor TransportSession {
     }
 
     /// Whether the security type byte for the current auth has already been sent.
-    /// For Type 33, the MacAuthenticator combines it with the first message.
+    /// For types 33 and 36, the authenticator combines it with the first message.
     private var securityTypeSentSeparately = true
 
     private func readSecurityTypes33() async throws {
@@ -2563,10 +2563,12 @@ public actor TransportSession {
                 password: password
             )
         case .appleSRP:
-            authenticator = AppleSRPAuthenticator(
+            var appleSRP = AppleSRPAuthenticator(
                 username: username ?? "user",
                 password: password
             )
+            appleSRP.securityTypeAlreadySent = securityTypeSentSeparately
+            authenticator = appleSRP
         case .none:
             // No authentication needed
             return
@@ -4412,10 +4414,9 @@ public actor TransportSession {
             log.debug("Sent protocol version: \(version)")
 
         case .sendSecurityType(let type):
-            if type == .macAuthentication {
-                // Type 33: Don't send the type byte separately.
-                // MacAuthenticator will combine it with the RSA1 request
-                // in a single TCP write (macOS server requires this).
+            if type == .macAuthentication || type == .appleSRP {
+                // screensharingd can close the connection if the selection
+                // arrives before the RSA1 or SRP request. Use one write.
                 securityTypeSentSeparately = false
                 log.debug("Security type \(type) will be sent with first auth message")
             } else {

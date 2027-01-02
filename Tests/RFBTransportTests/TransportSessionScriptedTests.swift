@@ -363,13 +363,15 @@ final class TransportSessionScriptedTests: XCTestCase {
         XCTAssertEqual(stepOne[handshakePrefix - 1], SecurityType.appleSRP.rawValue)
         try fixture.sendServerBytes(srp.challengeMessage)
 
+        let expectedOptions = "mda=SHA-512,replay_detection,kdf=SALTED-SHA512-PBKDF2"
         let stepThreeLength = 8 + (2 + 256) + (1 + 64)
-            + (2 + AppleSRPAuthenticator.clientOptions.utf8.count) + (1 + 16)
+            + (2 + expectedOptions.utf8.count) + (1 + 16)
         let afterStepThree = handshakePrefix + stepOneLength + stepThreeLength
         let stepThreeBytes = await fixture.waitForClientBytes(atLeast: afterStepThree)
         let stepThree = try XCTUnwrap(stepThreeBytes)
         var proof = SRPWireFields(unwrapping: Data(stepThree.dropFirst(handshakePrefix + stepOneLength)))
         let verified = try XCTUnwrap(srp.verify(a: proof.mpi(), m1: proof.opaque()))
+        XCTAssertEqual(proof.string(), expectedOptions)
         var reply = TestSRPServer.confirmationMessage(m2: verified.m2)
         reply.append(contentsOf: [0, 0, 0, 0])
         // 0x52 is a Mac nobody else is using: no session question.

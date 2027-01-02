@@ -10,12 +10,18 @@ import RFBProtocol
 /// 3. C→S: `m(A) o(M1) s(options) o(cIV)`
 /// 4. S→C: `o(M2) o(sIV) s(options) u(maxBuffer)`, then the RFB SecurityResult
 ///
-/// A rejected proof gets a one-byte body instead of step 4.
+/// On rejection, macOS can send just the four-byte RFB failure result.
 public struct AppleSRPAuthenticator: Authenticator, Sendable {
 
     /// Requests no SASL security layer, leaving the RFB stream in the clear
     /// for Apple's own msg 18 encryption.
-    static let clientOptions = "mda=SHA-512"
+    static func clientOptions(for serverOptions: String) -> String {
+        let offered = serverOptions.split(separator: ",")
+        var options = "mda=SHA-512"
+        if offered.contains("replay_detection") { options += ",replay_detection" }
+        if offered.contains("kdf=SALTED-SHA512-PBKDF2") { options += ",kdf=SALTED-SHA512-PBKDF2" }
+        return options
+    }
 
     private static let maxMessageLength = 0x8000
 
@@ -23,6 +29,10 @@ public struct AppleSRPAuthenticator: Authenticator, Sendable {
     private let password: String
     private let privateKey: (@Sendable () throws -> Data)?
     private let log = VNCLogger(category: "AppleSRP")
+
+    /// Direct callers already selected type 36. TransportSession can defer
+    /// selection so screensharingd receives it with the initial request.
+    var securityTypeAlreadySent = true
 
     public init(username: String, password: String) {
         self.init(username: username, password: password, privateKey: nil)
@@ -42,10 +52,10 @@ public struct AppleSRPAuthenticator: Authenticator, Sendable {
             AppleSRPBuffer.securityType36Request(
                 username: username,
                 clientNonce: AppleSRPClient.randomBytes(count: 16)),
+            includeSecurityType: !securityTypeAlreadySent,
             connection: connection)
 
-        let challengeBody = try await readMessage(connection: connection)
-        guard challengeBody.count > 1 else {
+        guard let challengeBody = try await readMessage(connection: connection) else {
             throw VNCProtocolError.authenticationFailed("The server rejected the user name")
         }
         let challenge = try AppleSRPBuffer.parseSecurityType36Challenge(challengeBody)
@@ -63,12 +73,11 @@ public struct AppleSRPAuthenticator: Authenticator, Sendable {
             AppleSRPBuffer.clientEvidence(
                 publicKey: client.publicKey,
                 proof: client.proof,
-                options: Self.clientOptions,
+                options: Self.clientOptions(for: challenge.options),
                 clientSalt: AppleSRPClient.randomBytes(count: 16)),
             connection: connection)
 
-        let confirmationBody = try await readMessage(connection: connection)
-        guard confirmationBody.count > 1 else {
+        guard let confirmationBody = try await readMessage(connection: connection) else {
             throw VNCProtocolError.authenticationFailed("Incorrect user name or password")
         }
         let confirmation = try AppleSRPBuffer.parseSecurityType36Confirmation(confirmationBody)
@@ -81,8 +90,11 @@ public struct AppleSRPAuthenticator: Authenticator, Sendable {
             appleSessionKey: AppleSRPClient.rfbSessionKey(from: client.sessionKey))
     }
 
-    private func send(_ buffer: Data, connection: any RFBConnection) async throws {
+    private func send(
+        _ buffer: Data, includeSecurityType: Bool = false, connection: any RFBConnection
+    ) async throws {
         var message = Data()
+        if includeSecurityType { message.append(SecurityType.appleSRP.rawValue) }
         let length = UInt32(buffer.count)
         message.append(UInt8((length >> 24) & 0xFF))
         message.append(UInt8((length >> 16) & 0xFF))
@@ -92,9 +104,12 @@ public struct AppleSRPAuthenticator: Authenticator, Sendable {
         try await connection.send(message)
     }
 
-    private func readMessage(connection: any RFBConnection) async throws -> Data {
+    private func readMessage(connection: any RFBConnection) async throws -> Data? {
         let header = try await connection.read(exactly: 4)
         let length = header.reduce(0) { ($0 << 8) | Int($1) }
+        // macOS sends SecurityResult = 1 alone. wayshare adds a byte.
+        // Neither can be a length-wrapped SRP message. Login ends here.
+        if length == 1 { return nil }
         guard length > 0, length < Self.maxMessageLength else {
             throw VNCProtocolError.authenticationFailed("Apple SRP: invalid message length \(length)")
         }

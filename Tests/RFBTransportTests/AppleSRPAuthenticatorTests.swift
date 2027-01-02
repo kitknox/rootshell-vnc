@@ -35,7 +35,54 @@ final class AppleSRPAuthenticatorTests: XCTestCase {
 
         let key = try XCTUnwrap(script.sessionKey)
         XCTAssertEqual(result.appleSessionKey, Data(SHA256.hash(data: key).prefix(16)))
-        XCTAssertEqual(script.clientOptions, AppleSRPAuthenticator.clientOptions)
+        XCTAssertEqual(script.clientOptions, "mda=SHA-512,replay_detection,kdf=SALTED-SHA512-PBKDF2")
+    }
+
+    func testSelectsOnlySupportedAdvertisedOptions() {
+        XCTAssertEqual(AppleSRPAuthenticator.clientOptions(for: "mda=SHA-512"), "mda=SHA-512")
+        XCTAssertEqual(
+            AppleSRPAuthenticator.clientOptions(for: "mda=SHA-512,replay_detection,conf+int=ChaCha20-Poly1305"),
+            "mda=SHA-512,replay_detection")
+        XCTAssertEqual(
+            AppleSRPAuthenticator.clientOptions(for: "kdf=SALTED-SHA512-PBKDF2,mda=SHA-512"),
+            "mda=SHA-512,kdf=SALTED-SHA512-PBKDF2")
+        XCTAssertEqual(
+            AppleSRPAuthenticator.clientOptions(for: "mda=SHA-512,no_replay_detection,kdf=SALTED-SHA512-PBKDF2x"),
+            "mda=SHA-512")
+    }
+
+    func testSessionSendsSelectionWithRequestAndHandlesBareRejection() async throws {
+        let connection = ScriptedRFBConnection()
+        let version = ProtocolVersion.apple.wireBytes()
+        await connection.enqueueServerBytes(version + Data([3, 30, 33, 36]))
+        await connection.setOnSend { sent in
+            if sent == version { return nil }
+            // screensharingd can close on a standalone type byte.
+            XCTAssertEqual(sent.first, 36)
+            let request = sent.dropFirst()
+            XCTAssertEqual(request.count, 36)
+            XCTAssertEqual(request.prefix(4), SRPWireFields.uint32(32))
+            return Data([0, 0, 0, 1])
+        }
+        await connection.finishServerStream()
+        let session = TransportSession(
+            host: "mac.invalid", port: 5900, password: "secret", username: "user1",
+            connection: connection, securityPolicy: .appleSRP)
+        do {
+            try await session.connect()
+            XCTFail("Expected rejection before the challenge")
+        } catch let error as VNCProtocolError {
+            XCTAssertEqual(error, .authenticationFailed("The server rejected the user name"))
+        }
+        await session.disconnect()
+    }
+
+    func testBareRejectionInsteadOfConfirmation() async throws {
+        let server = try TestSRPServer(password: "secret", iterations: 1000)
+        // End the stream after SecurityResult. Any extra read throws connectionClosed.
+        let sent = try await assertRejected(
+            server.challengeMessage + Data([0, 0, 0, 1]), reason: "Incorrect user name or password")
+        XCTAssertEqual(sent, 2)
     }
 
     func testRejectedProofIsAuthenticationFailure() async throws {
@@ -178,8 +225,8 @@ private final class ScriptedType36Server: @unchecked Sendable {
             var fields = SRPWireFields(unwrapping: sent)
             switch step {
             case 1:
-                XCTAssertEqual(fields.string(), username)
                 XCTAssertEqual(fields.string(), "")
+                XCTAssertEqual(fields.string(), username)
                 XCTAssertEqual(fields.string(), "")
                 XCTAssertEqual(fields.opaque().count, 16)
                 return server.challengeMessage

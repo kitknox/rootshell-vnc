@@ -130,7 +130,8 @@ extension TestSRPServer {
         challenge += SRPWireFields.opaque(salt)
         challenge += SRPWireFields.mpi(Self.pad(publicKey))
         challenge += SRPWireFields.uint64(iterations)
-        challenge += SRPWireFields.string("mda=SHA-512,replay_detection,conf+int=ChaCha20-Poly1305")
+        challenge += SRPWireFields.string(
+            "mda=SHA-512,replay_detection,conf+int=ChaCha20-Poly1305,kdf=SALTED-SHA512-PBKDF2")
         return SRPWireFields.message(challenge)
     }
 
