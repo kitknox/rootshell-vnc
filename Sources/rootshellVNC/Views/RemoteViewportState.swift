@@ -388,8 +388,11 @@ struct RemoteViewportState: Equatable, Sendable {
         guard fitMode == .width, viewSize.width > 0, viewSize.height > 0,
               framebufferSize.width > 0, framebufferSize.height > 0 else { return scale }
 
-        let fittedWidth = framebufferSize.width * fit.width
-        return scale * max(1, viewSize.width / fittedWidth)
+        // When the desktop already fills the width, fitScale uses this same
+        // ratio. Reconstructing the fitted width can round down and enable panning.
+        let widthScale = viewSize.width / framebufferSize.width
+        guard widthScale > fit.width else { return scale }
+        return scale * (viewSize.width / (framebufferSize.width * fit.width))
     }
 
     func displayedFrame(
